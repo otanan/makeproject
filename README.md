@@ -14,7 +14,10 @@ MakeProject is a macOS desktop app for building project folders from YAML templa
 - Python-backed custom tokens (same `{mp:token}` syntax)
 - Preview tree before generation
 - Conflict handling when generating into existing folders
-- **Keyboard shortcuts** - Cmd+Enter to generate, Cmd+F to search templates
+- **Editor improvements** - syntax highlighting, local Find, VS Code-style line commands, and native text undo
+- Context-aware autocomplete for YAML keywords, saved templates, and tokens
+- Background previews and generation with cancellation
+- **Keyboard shortcuts** - Cmd+Alt+Enter to generate, Cmd+P to search templates
 - Automatic update checks and in-app updater
 - Theme toggle
 - Configurable template storage locations
@@ -34,16 +37,58 @@ If the app is in a protected location, the updater will prompt you to move it to
 2. In the Project Templates panel, create a new template.
 3. Edit the YAML in the Project YAML panel.
 4. Add or edit file templates in the File Templates panel.
-5. Press **Cmd+Enter** to generate the project (or click Generate Project).
+5. Press **Cmd+Alt+Enter** to generate the project (or click Generate Project).
 
 ## Keyboard Shortcuts
 
-- **Cmd+Enter** - Generate project
-- **Cmd+F** - Search templates
-- **Cmd+N** - New project template
-- **Cmd+S** - Save current template
-- **Cmd+Z/Shift+Z** - Undo/Redo
-- **Cmd++/Cmd+-** - Increase/Decrease font size
+| Shortcut (macOS) | Action |
+| --- | --- |
+| Cmd+Alt+Enter | Generate project from anywhere |
+| Cmd+Enter / Cmd+Shift+Enter | Insert line below / above in an editor |
+| Cmd+F | Find in the focused editor; otherwise search templates |
+| Cmd+G / Cmd+Shift+G | Next / previous editor search match |
+| Cmd+P | Search project templates |
+| Cmd+N | New project template; preserve the previous draft |
+| Cmd+S | Save the focused template or token |
+| Cmd+Z / Cmd+Shift+Z | Undo / redo in the focused text field or editor |
+| Ctrl+Space | Show suggestions in the focused editor |
+| Tab / Shift+Tab | Indent / outdent the current line or selection |
+| Cmd+] / Cmd+[ | Indent / outdent |
+| Cmd+/ | Toggle line comments using the file's language |
+| Option+Up / Option+Down | Move line or selection |
+| Shift+Option+Up / Shift+Option+Down | Duplicate line or selection |
+| Cmd+Shift+K | Delete line or selected lines |
+| Cmd+L | Select line |
+| Cmd++ / Cmd+- | Increase / decrease editor font size |
+
+Find supports Enter/Shift+Enter, wraps at the document boundaries, and closes
+with Escape. Cmd+Enter still generates when focus is outside a code editor.
+These are common [VS Code macOS bindings](https://code.visualstudio.com/shortcuts/keyboard-shortcuts-macos.pdf),
+not the full VS Code command set: multi-cursor editing and regex replacement are
+not implemented. Syntax highlighting is selected from the file template's name
+and also appears in generated text previews.
+
+## Autocomplete
+
+Suggestions appear as you type. Use **Up/Down** to choose, **Tab** or **Enter**
+to insert, and **Escape** to dismiss. **Ctrl+Space** or **Edit → Show Suggestions**
+opens the list manually. Tab otherwise keeps its usual indentation behavior.
+
+- In Project YAML, typing `- fil` suggests keywords such as `file` and
+  `file_template`, with short descriptions.
+- After `file_template:` or a file's `template:`, suggestions list saved file
+  templates. A template matching the preceding `file:` name ranks first;
+  matching basenames and extensions follow. Type part of a filename or path
+  to narrow the list.
+- `folder_template:` and a folder's `template:` suggest template folders;
+  `project_template:` suggests saved project templates.
+- In YAML, file templates, and custom tokens, typing `{mp:` suggests built-in
+  tokens, saved custom tokens, and project fields. Typing `{mp` also offers
+  inline Python and Python block forms.
+
+Inserted paths preserve existing quotes and comments and receive YAML quoting
+when needed. Each accepted suggestion can be undone in one step. Suggestions
+use cached library names and do not execute templates or Python snippets.
 
 ## Project Templates (YAML)
 
@@ -237,26 +282,54 @@ Use the Custom Tokens panel to add your own (for example, `email`), then referen
 Custom tokens can also be marked as Python; the app evaluates them when referenced with `{mp:name}` (same syntax as text tokens).
 Single-line Python values are treated as expressions, multi-line values are treated as blocks.
 
-Python tokens:
+Python tokens work in both inline YAML content and file templates.
 
-Use `{mp.py: expression}` for a single expression, or `{mp.py} ... {/mp.py}` for a code block. The expression result is inserted as text. The block should return or print a value.
+Whitespace inside the token delimiters is allowed: `{ mp.py: 2+3 }` and
+`{mp.py: 2+3}` both render as `5`. The same applies to ordinary tokens such as
+`{ mp:title }` and block delimiters `{ mp.py } ... { /mp.py }`.
+
+Use `{mp.py: expression}` for a single expression, or `{mp.py} ... {/mp.py}` for a code block. Expressions can contain dictionaries, nested braces, and f-strings. Multi-line
+snippets can assign `result`, print a value, return a value, or end with an
+expression. For example, this works inside a `.tex`, `.py`, or other text file template:
+
+```text
+{mp.py: f"{context['file_stem']} — {context['title']}"}
+
+{mp.py}
+rows = [f"{i},{i*i}" for i in range(4)]
+"\n".join(rows)
+{/mp.py}
+```
+
+Python runs during preview as well as generation. The default interpreter runs
+in-process and has no execution timeout. Cancel and closing the app prevent
+subsequent generation writes; they do not forcibly interrupt Python already
+running in that process.
 
 ## Python Settings
 
 The Settings window includes a Python Settings tab:
 
-- Python interpreter path (defaults to the app's Python interpreter).
+- Python interpreter path (defaults to the app's Python interpreter). A custom executable, including a virtual environment, runs snippets in a subprocess with a 10-second timeout.
 - Python Preamble: code that runs before every Python expression or block during generation, so you can define helpers or shared variables.
 
 ## Generating Projects
 
-1. Press **Cmd+Enter** (or click Generate Project).
+1. Press **Cmd+Alt+Enter** (or click Generate Project).
 2. Choose an output folder.
 3. Resolve conflicts when prompted:
    - **Overwrite**, **Merge**, **Keep Both**, **Skip**, or **Cancel** depending on the conflict.
    - Check **"Apply to all"** to use the same decision for all remaining conflicts.
 
-The app shows a progress bar while generating.
+Preview computation and generation run in the background. Typing keeps the
+latest pending preview instead of queueing every intermediate edit. Generation
+shows progress and a Cancel button. Existing files are replaced atomically;
+cancelling preserves already completed files, and does not roll back the whole
+project. Folder and file conflict choices have separate "Apply to all" scopes.
+
+Generation captures the current YAML, title, and custom-field values when you
+start it. Referenced template files, saved custom tokens, and Python settings are
+read during rendering, so finish saving those before starting generation.
 
 ## Template Locations
 
@@ -335,7 +408,7 @@ pytest>=7.0.0
 **Custom Token:**
 - `email` = "yourname@example.com"
 
-**Result:** Press Cmd+Enter, choose output folder, and get a complete Python project with tests!
+**Result:** Press Cmd+Alt+Enter, choose output folder, and get a complete Python project with tests!
 
 ### Example 2: Web Project with Assets
 
@@ -540,7 +613,7 @@ This generates a complete LaTeX report with figures (binary files copied as-is),
 
 ## Tips
 
-- **Search templates** - Press Cmd+F to quickly find project or file templates
+- **Search templates** - Use Cmd+P for project templates, or either library search field
 - **Organize with folders** - Group related file templates into folders and use `folder_template` or the `template` property to insert them all at once
 - **Binary files** - Add logos, PDFs, or other assets to file templates; they'll be copied without modification
 - **Preview before generating** - Use the Preview panel to see exactly what will be created
@@ -550,6 +623,31 @@ This generates a complete LaTeX report with figures (binary files copied as-is),
 - **Python for dynamic content** - Use Python blocks to generate repetitive structures or computed content
 - **Case-insensitive tokens** - `{mp:title}`, `{MP:TITLE}`, and `{Mp:Title}` all work the same
 
+## Development and verification
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python main.py
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v
+```
+
+The tests isolate storage from your personal library. To try the app with a
+separate library, set `MAKEPROJECT_DATA_DIR` to a directory of your choice.
+`_AI/smoke_app.py` uses a temporary library and captures the full window in both
+themes; pass `--native` to exercise the macOS Cocoa platform plugin.
+
+Build a separate local app without replacing an installed copy:
+
+```sh
+PYINSTALLER_CONFIG_DIR=_AI/pyinstaller-cache .venv/bin/python -m PyInstaller \
+    --distpath _AI/dist --workpath _AI/build --noconfirm MakeProject.spec
+```
+
+Review artifacts, reproducible synthetic benchmarks, and optional layout
+sketches are in `_AI/`. Benchmark improvements describe their specific workloads,
+not a single whole-app performance multiplier.
+
 ## Contributing
 
-Issues and feature requests: https://github.com/anthropics/makeproject/issues
+Issues and feature requests: https://github.com/otanan/makeproject/issues

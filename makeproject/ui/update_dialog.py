@@ -103,6 +103,11 @@ class UpdateDialog(QDialog):
     def set_status(self, message: str):
         self.status_label.setText(message)
 
+    def reject(self):
+        # Escape and the title-bar close button must obey the disabled Cancel.
+        if not self._is_updating:
+            super().reject()
+
     def set_progress(self, value: int):
         self.progress_bar.setValue(value)
 

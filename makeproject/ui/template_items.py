@@ -84,7 +84,7 @@ class InlineEdit(QLineEdit):
     def changeEvent(self, event):
         from PyQt6.QtCore import QEvent
         super().changeEvent(event)
-        if event.type() == QEvent.Type.PaletteChange:
+        if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.FontChange):
             if self._hint_action:
                 self._hint_action.setIcon(self._build_return_icon())
                 self._update_return_hint_visibility()
@@ -111,6 +111,9 @@ class TemplateListItem(QWidget):
     ):
         super().__init__(parent)
         self._name = name
+        if not editable:
+            # Route row selection/dragging consistently through the list viewport.
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._has_unsaved = False
         self._editable = editable
         self._edit_finished = False
@@ -143,6 +146,7 @@ class TemplateListItem(QWidget):
             self.name_label = None
         else:
             self.name_label = QLabel(name)
+            self.name_label.setTextFormat(Qt.TextFormat.PlainText)
             self.name_label.setSizePolicy(
                 QSizePolicy.Policy.Expanding,
                 QSizePolicy.Policy.Preferred
@@ -206,7 +210,9 @@ class TemplateListItem(QWidget):
                     self._cancel_edit()
                     return True
             elif event.type() == QEvent.Type.FocusOut:
-                if self._auto_confirm_on_focus_out:
+                if (self._auto_confirm_on_focus_out and event.reason() not in (
+                    Qt.FocusReason.PopupFocusReason, Qt.FocusReason.ActiveWindowFocusReason,
+                )):
                     self._confirm_or_cancel()
         return super().eventFilter(obj, event)
 
@@ -414,6 +420,7 @@ class FolderListItem(QWidget):
             self.name_label = None
         else:
             self.name_label = QLabel(name)
+            self.name_label.setTextFormat(Qt.TextFormat.PlainText)
             self.name_label.setSizePolicy(
                 QSizePolicy.Policy.Expanding,
                 QSizePolicy.Policy.Preferred
@@ -467,7 +474,9 @@ class FolderListItem(QWidget):
                     self._cancel_edit()
                     return True
             elif event.type() == QEvent.Type.FocusOut:
-                if self._auto_confirm_on_focus_out:
+                if (self._auto_confirm_on_focus_out and event.reason() not in (
+                    Qt.FocusReason.PopupFocusReason, Qt.FocusReason.ActiveWindowFocusReason,
+                )):
                     self._confirm_or_cancel()
         return super().eventFilter(obj, event)
 

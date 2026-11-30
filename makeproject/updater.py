@@ -57,7 +57,10 @@ class UpdateDownloader(QThread):
         try:
             # Check if app is in writable location
             app_path = get_app_path()
-            if app_path and not is_writable_location(app_path):
+            if app_path is None:
+                self.finished.emit(False, "Updates can only be installed by the packaged app.")
+                return
+            if not is_writable_location(app_path):
                 self.finished.emit(False, 
                     "Cannot update: App is in a protected location.\n"
                     "Please move the app to ~/Applications for automatic updates.")
@@ -69,19 +72,19 @@ class UpdateDownloader(QThread):
             ensure_directories()
             zip_path = UPDATES_DIR / "update.zip"
             
-            response = requests.get(self.download_url, stream=True)
-            response.raise_for_status()
-            
-            total_size = int(response.headers.get('content-length', 0))
-            downloaded = 0
-            
-            with open(zip_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if total_size:
-                        progress = int((downloaded / total_size) * 50)  # 0-50%
-                        self.progress.emit(progress)
+            with requests.get(self.download_url, stream=True, timeout=(10, 30)) as response:
+                response.raise_for_status()
+                total_size = int(response.headers.get('content-length', 0))
+                downloaded = 0
+                with open(zip_path, 'wb') as f:
+                    for chunk in response.iter_content(chunk_size=256 * 1024):
+                        if self.isInterruptionRequested():
+                            self.finished.emit(False, "Update cancelled.")
+                            return
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        if total_size:
+                            self.progress.emit(min(50, int(downloaded * 50 / total_size)))
             
             self.status.emit("Extracting update...")
             self.progress.emit(60)
@@ -98,6 +101,9 @@ class UpdateDownloader(QThread):
             new_app_path = find_app_in_directory(extract_path)
             if not new_app_path:
                 self.finished.emit(False, "Update package does not contain a valid app.")
+                return
+            if self.isInterruptionRequested():
+                self.finished.emit(False, "Update cancelled.")
                 return
             
             self.status.emit("Installing update...")
@@ -135,36 +141,19 @@ def check_for_update() -> Optional[Tuple[str, str]]:
     Check GitHub for a newer version.
     Returns (new_version, download_url) if update available, None otherwise.
     """
-    try:
-        headers = {'Accept': 'application/vnd.github.v3+json'}
-        response = requests.get(GITHUB_API_URL, headers=headers, timeout=10)
+    headers = {'Accept': 'application/vnd.github.v3+json'}
+    with requests.get(GITHUB_API_URL, headers=headers, timeout=10) as response:
         response.raise_for_status()
-        
         data = response.json()
-        tag_name = data.get('tag_name', '')
-        
-        if not tag_name:
-            return None
-        
-        current = parse_version(get_current_version())
-        latest = parse_version(tag_name)
-        
-        if latest > current:
-            # Find the .zip asset
-            assets = data.get('assets', [])
-            for asset in assets:
-                if asset.get('name', '').endswith('.zip'):
-                    return (tag_name, asset.get('browser_download_url'))
-            
-            # Fallback to zipball_url
-            zipball = data.get('zipball_url')
-            if zipball:
-                return (tag_name, zipball)
-        
+    tag_name = data.get('tag_name', '')
+    if not tag_name or parse_version(tag_name) <= parse_version(get_current_version()):
         return None
-        
-    except Exception:
-        return None
+    for asset in data.get('assets', []):
+        url = asset.get('browser_download_url')
+        if asset.get('name', '').lower() == 'makeproject.zip' and url:
+            return tag_name, url
+    # GitHub's zipball is source code, not an installable application.
+    raise RuntimeError("This release does not include MakeProject.zip.")
 
 
 def get_app_path() -> Optional[Path]:
@@ -187,10 +176,8 @@ def is_writable_location(app_path: Path) -> bool:
     """Check if the app location is writable."""
     try:
         # Check if we can write to the parent directory
-        parent = app_path.parent
-        test_file = parent / '.update_test'
-        test_file.touch()
-        test_file.unlink()
+        with tempfile.TemporaryFile(dir=app_path.parent):
+            pass
         return True
     except (PermissionError, OSError):
         return False
@@ -199,7 +186,7 @@ def is_writable_location(app_path: Path) -> bool:
 def find_app_in_directory(directory: Path) -> Optional[Path]:
     """Find a .app bundle in the given directory (recursive)."""
     for item in directory.rglob('*.app'):
-        if item.is_dir():
+        if (item / "Contents" / "Info.plist").is_file() and (item / "Contents" / "MacOS").is_dir():
             return item
     return None
 
@@ -221,29 +208,34 @@ def extract_zip_with_ditto(zip_path: Path, extract_path: Path) -> None:
 
 def replace_app(old_app: Path, new_app: Path) -> Tuple[bool, str]:
     """Replace the old app with the new one."""
+    staging_dir = None
+    backup_path = None
+    original_moved = False
+    installed = False
+    restored = False
     try:
-        backup_path = old_app.parent / f"{old_app.stem}_backup.app"
-        
-        # Remove old backup if exists
-        if backup_path.exists():
-            shutil.rmtree(backup_path)
-        
-        # Move current app to backup
-        shutil.move(str(old_app), str(backup_path))
-        
-        # Move new app to location
-        shutil.move(str(new_app), str(old_app))
-        
-        # Remove backup
-        shutil.rmtree(backup_path)
-        
+        # Complete the potentially failing cross-volume copy before moving the
+        # installed app. The final renames happen on the same filesystem.
+        staging_dir = Path(tempfile.mkdtemp(prefix=".makeproject-update-", dir=old_app.parent))
+        staged_app = staging_dir / old_app.name
+        backup_path = staging_dir / "previous.app"
+        shutil.copytree(new_app, staged_app, symlinks=True)
+        old_app.rename(backup_path)
+        original_moved = True
+        staged_app.rename(old_app)
+        installed = True
         return True, "Update installed successfully."
-        
     except Exception as e:
-        # Try to restore backup
-        if backup_path.exists() and not old_app.exists():
-            shutil.move(str(backup_path), str(old_app))
+        if original_moved and backup_path.exists() and not old_app.exists():
+            try:
+                backup_path.rename(old_app)
+                restored = True
+            except OSError as restore_error:
+                return False, f"Update failed: {e}. Restore the original app from {backup_path}: {restore_error}"
         return False, f"Failed to replace app: {str(e)}"
+    finally:
+        if staging_dir is not None and (not original_moved or installed or restored):
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def relaunch_app(app_path: Path) -> bool:

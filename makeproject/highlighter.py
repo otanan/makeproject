@@ -7,11 +7,31 @@ Supports highlighting for:
 """
 
 import re
+from pathlib import Path
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QSyntaxHighlighter, QTextCharFormat, QColor, QFont
 
 
-class YAMLHighlighter(QSyntaxHighlighter):
+class _UnicodeHighlighter(QSyntaxHighlighter):
+    """Translate Python character offsets to Qt's UTF-16 document offsets."""
+
+    def _begin_block(self, text):
+        self._offsets = None
+        if any(ord(char) > 0xFFFF for char in text):
+            offsets = [0]
+            for char in text:
+                offsets.append(offsets[-1] + (2 if ord(char) > 0xFFFF else 1))
+            self._offsets = offsets
+
+    def setFormat(self, start, length, format):
+        offsets = getattr(self, "_offsets", None)
+        if offsets is not None:
+            end = min(start + length, len(offsets) - 1)
+            start, length = offsets[start], offsets[end] - offsets[start]
+        super().setFormat(start, length, format)
+
+
+class YAMLHighlighter(_UnicodeHighlighter):
     """Syntax highlighter for YAML with special MakeProject token support."""
     PYTHON_BLOCK_STATE = 1
 
@@ -79,6 +99,8 @@ class YAMLHighlighter(QSyntaxHighlighter):
         # Strings
         self.formats['string'] = self._create_format(colors['string'])
         
+        self.formats['number'] = self._create_format(colors['number'])
+
         # Booleans
         self.formats['boolean'] = self._create_format(colors['boolean'], bold=True)
         
@@ -140,12 +162,12 @@ class YAMLHighlighter(QSyntaxHighlighter):
         self.rules.append((re.compile(r"'[^']*'"), 'string'))
         
         # MakeProject tokens {mp:...} and {mp.py:...}
-        self.rules.append((re.compile(r'\{mp(?:\.py)?\s*:[^}]+\}', re.IGNORECASE), 'token'))
-        self.rules.append((re.compile(r'\{\/mp\.py\s*\}', re.IGNORECASE), 'token'))
+        self.rules.append((re.compile(r'\{\s*mp(?:\.py)?\s*:[^}]+\}', re.IGNORECASE), 'token'))
+        self.rules.append((re.compile(r'\{\s*\/mp\.py\s*\}', re.IGNORECASE), 'token'))
 
-        self.python_block_start_re = re.compile(r'\{mp\.py\s*\}', re.IGNORECASE)
-        self.python_block_end_re = re.compile(r'\{\/mp\.py\s*\}', re.IGNORECASE)
-        self.python_expr_start_re = re.compile(r'\{mp\.py\s*:\s*', re.IGNORECASE)
+        self.python_block_start_re = re.compile(r'\{\s*mp\.py\s*\}', re.IGNORECASE)
+        self.python_block_end_re = re.compile(r'\{\s*\/mp\.py\s*\}', re.IGNORECASE)
+        self.python_expr_start_re = re.compile(r'\{\s*mp\.py\s*:\s*', re.IGNORECASE)
         keywords = [
             "and", "as", "assert", "async", "await", "break", "class", "continue",
             "def", "del", "elif", "else", "except", "False", "finally", "for",
@@ -275,6 +297,7 @@ class YAMLHighlighter(QSyntaxHighlighter):
     
     def highlightBlock(self, text):
         """Apply syntax highlighting to a block of text."""
+        self._begin_block(text)
         python_ranges, python_token_ranges = self._collect_python_block_ranges(text)
         comment_start = self._comment_start(text)
         handled_special_case = False
@@ -303,7 +326,7 @@ class YAMLHighlighter(QSyntaxHighlighter):
             self.setFormat(value_start, len(value), self.formats['file_folder_name'])
             
             # Override with token format for any {mp:...} patterns
-            for match in re.finditer(r'\{mp:[^}]+\}', value, re.IGNORECASE):
+            for match in re.finditer(r'\{\s*mp\s*:[^}]+\}', value, re.IGNORECASE):
                 self.setFormat(value_start + match.start(), match.end() - match.start(), self.formats['token'])
             handled_special_case = True
 
@@ -327,7 +350,7 @@ class YAMLHighlighter(QSyntaxHighlighter):
                     'folder_template', 'project_template', 'title', 'description'
                 ):
                     self.setFormat(prefix_len, key_len, self.formats['file_folder_name'])
-                    for match in re.finditer(r'\{mp:[^}]+\}', key_text, re.IGNORECASE):
+                    for match in re.finditer(r'\{\s*mp\s*:[^}]+\}', key_text, re.IGNORECASE):
                         self.setFormat(prefix_len + match.start(),
                                       match.end() - match.start(),
                                       self.formats['token'])
@@ -347,7 +370,7 @@ class YAMLHighlighter(QSyntaxHighlighter):
                         value_text = implicit_file_match.group(2)
                         value_len = len(value_text)
                         self.setFormat(prefix_len, value_len, self.formats['key'])
-                        for match in re.finditer(r'\{mp:[^}]+\}', value_text, re.IGNORECASE):
+                        for match in re.finditer(r'\{\s*mp\s*:[^}]+\}', value_text, re.IGNORECASE):
                             self.setFormat(prefix_len + match.start(),
                                           match.end() - match.start(),
                                           self.formats['token'])
@@ -389,128 +412,180 @@ class YAMLHighlighter(QSyntaxHighlighter):
             self.setFormat(comment_start, len(text) - comment_start, self.formats['comment'])
 
 
-class PythonHighlighter(QSyntaxHighlighter):
-    """Syntax highlighter for Python code blocks."""
+class FileTemplateHighlighter(_UnicodeHighlighter):
+    """Incremental, dependency-free highlighting selected from a template filename.
 
-    TRIPLE_DOUBLE_STATE = 1
-    TRIPLE_SINGLE_STATE = 2
+    Only the changed text blocks are lexed. Strings/comments share one scanner so
+    punctuation inside strings does not turn the remainder of the line into a comment.
+    """
 
-    def __init__(self, parent=None, dark_mode=True):
+    LANGUAGES = {
+        ".py": "python", ".pyw": "python", ".pyi": "python",
+        ".yaml": "yaml", ".yml": "yaml", ".json": "json", ".jsonc": "javascript",
+        ".js": "javascript", ".jsx": "javascript", ".ts": "javascript", ".tsx": "javascript",
+        ".mjs": "javascript", ".cjs": "javascript", ".css": "css", ".scss": "css",
+        ".html": "html", ".htm": "html", ".xml": "html", ".svg": "html",
+        ".tex": "latex", ".sty": "latex", ".cls": "latex", ".bib": "latex",
+        ".typ": "typst", ".md": "markdown", ".markdown": "markdown",
+        ".sh": "shell", ".bash": "shell", ".zsh": "shell", ".fish": "shell",
+        ".toml": "toml", ".ini": "toml", ".cfg": "toml", ".conf": "toml",
+        ".c": "javascript", ".h": "javascript", ".cpp": "javascript",
+        ".hpp": "javascript", ".rs": "javascript", ".swift": "javascript",
+    }
+    COMMENT_PREFIXES = {
+        "python": "#", "yaml": "#", "shell": "#", "toml": "#",
+        "javascript": "//", "typst": "//", "latex": "%",
+    }
+    TOKEN_RE = re.compile(r"\{\s*mp\s*:[^}]+\}|\{\s*/?mp\.py\s*[}:]", re.IGNORECASE)
+
+    @classmethod
+    def language_for_filename(cls, filename):
+        name = Path(filename or "").name.lower()
+        if name in ("makefile", "dockerfile", ".gitignore", ".env", ".bashrc", ".zshrc"):
+            return "shell"
+        return cls.LANGUAGES.get(Path(name).suffix, "text")
+
+    def __init__(self, parent=None, dark_mode=True, filename="", language=None):
         super().__init__(parent)
         self.dark_mode = dark_mode
+        self.language = language or self.language_for_filename(filename)
         self._setup_formats()
         self._setup_rules()
 
     def _setup_formats(self):
-        if self.dark_mode:
-            colors = {
-                "keyword": "#C792EA",
-                "builtin": "#82AAFF",
-                "string": "#C3E88D",
-                "number": "#F78C6C",
-                "comment": "#6C7086",
-            }
-        else:
-            colors = {
-                "keyword": "#8250DF",
-                "builtin": "#0550AE",
-                "string": "#0A3069",
-                "number": "#CF222E",
-                "comment": "#9CA3AF",
-            }
-
-        self.formats = {
-            "keyword": self._create_format(colors["keyword"], bold=True),
-            "builtin": self._create_format(colors["builtin"]),
-            "string": self._create_format(colors["string"]),
-            "number": self._create_format(colors["number"]),
-            "comment": self._create_format(colors["comment"], italic=True),
+        colors = {
+            "keyword": "#C792EA" if self.dark_mode else "#8250DF",
+            "builtin": "#82AAFF" if self.dark_mode else "#0550AE",
+            "string": "#C3E88D" if self.dark_mode else "#0A3069",
+            "number": "#F78C6C" if self.dark_mode else "#CF222E",
+            "comment": "#7F849C" if self.dark_mode else "#6B7280",
+            "token": "#1ABC9D" if self.dark_mode else "#0D9488",
         }
-
-    def _create_format(self, color, bold=False, italic=False):
-        fmt = QTextCharFormat()
-        fmt.setForeground(QColor(color))
-        if bold:
-            fmt.setFontWeight(QFont.Weight.Bold)
-        if italic:
-            fmt.setFontItalic(True)
-        return fmt
+        self.formats = {}
+        for name, color in colors.items():
+            format = QTextCharFormat()
+            format.setForeground(QColor(color))
+            if name in ("keyword", "token"):
+                format.setFontWeight(QFont.Weight.Bold)
+            if name == "comment":
+                format.setFontItalic(True)
+            self.formats[name] = format
 
     def _setup_rules(self):
-        keywords = [
-            "and", "as", "assert", "async", "await", "break", "class", "continue",
-            "def", "del", "elif", "else", "except", "False", "finally", "for",
-            "from", "global", "if", "import", "in", "is", "lambda", "None",
-            "nonlocal", "not", "or", "pass", "raise", "return", "True", "try",
-            "while", "with", "yield",
-        ]
-        builtins = [
-            "print", "len", "range", "dict", "list", "set", "tuple", "str",
-            "int", "float", "bool", "min", "max", "sum", "zip", "map", "filter",
-            "sorted", "enumerate", "any", "all",
-        ]
+        language = self.language
+        keywords = {
+            "python": "and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield match case",
+            "javascript": "as async await break case catch class const continue default delete do else enum export extends false finally for from func function if import in instanceof interface let new null private public return static struct super switch this throw true try type typeof undefined var void while with yield",
+            "typst": "as and auto break context continue else false for if import in include let none not or return set show true while",
+            "shell": "case do done elif else esac export fi for function if in local then while",
+            "json": "true false null",
+            "yaml": "true false null yes no on off",
+            "toml": "true false",
+        }.get(language, "")
+        self.rules = []
+        if keywords:
+            self.rules.append((re.compile(r"\b(?:" + "|".join(keywords.split()) + r")\b"), "keyword"))
+        if language != "text":
+            self.rules.append((re.compile(r"\b(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b"), "number"))
+        if language == "python":
+            self.rules.append((re.compile(r"\b(?:print|len|range|dict|list|set|tuple|str|int|float|bool|min|max|sum|zip|map|filter|sorted|enumerate|any|all)\b"), "builtin"))
+        elif language in ("yaml", "toml"):
+            self.rules.append((re.compile(r"^\s*(?:-\s*)?[\w.-]+(?=\s*[:=])"), "builtin"))
+        elif language == "html":
+            self.rules.append((re.compile(r"</?[\w:-]+|/?>"), "keyword"))
+        elif language == "latex":
+            self.rules.append((re.compile(r"\\(?:[A-Za-z@]+\*?|.)|@[A-Za-z]+"), "keyword"))
+        elif language == "markdown":
+            self.rules.extend([
+                (re.compile(r"^\s{0,3}#{1,6}\s+.*"), "keyword"),
+                (re.compile(r"!?\[[^]]*\]\([^)]*\)"), "builtin"),
+                (re.compile(r"`[^`]+`"), "string"),
+                (re.compile(r"\*\*[^*]+\*\*|__[^_]+__"), "keyword"),
+            ])
+        elif language == "css":
+            self.rules.append((re.compile(r"[\w-]+(?=\s*:)|#[0-9a-fA-F]{3,8}\b|\.[\w-]+"), "builtin"))
 
-        self.rules = [
-            (re.compile(r'"""[^"\\]*(\\.[^"\\]*)*"""'), "string"),
-            (re.compile(r"'''[^'\\]*(\\.[^'\\]*)*'''"), "string"),
-            (re.compile(r"\"[^\"\\]*(\\.[^\"\\]*)*\""), "string"),
-            (re.compile(r"'[^'\\]*(\\.[^'\\]*)*'"), "string"),
-            (re.compile(r"\b\d+(\.\d+)?\b"), "number"),
-            (re.compile(r"\b(" + "|".join(keywords) + r")\b"), "keyword"),
-            (re.compile(r"\b(" + "|".join(builtins) + r")\b"), "builtin"),
-            (re.compile(r"#.*$"), "comment"),
-        ]
+        # The scanner matches the earliest quote or comment delimiter and never rescans its body.
+        starts = []
+        self.multiline = []
+        if language == "python":
+            self.multiline += [(chr(34) * 3, chr(34) * 3, "string"), ("'" * 3, "'" * 3, "string")]
+        if language in ("javascript", "css", "typst"):
+            self.multiline.append(("/*", "*/", "comment"))
+        if language == "javascript":
+            self.multiline.append(("`", "`", "string"))
+        if language in ("html", "markdown"):
+            self.multiline.append(("<!--", "-->", "comment"))
+        for start, _, _ in self.multiline:
+            starts.append(re.escape(start))
+        comment = self.COMMENT_PREFIXES.get(language)
+        if comment:
+            starts.append(re.escape(comment))
+        if language != "text" and language != "markdown":
+            starts += [chr(34), "'"]
+        self._scan_re = re.compile("|".join(starts)) if starts else None
+        self._line_comment = comment
 
     def set_dark_mode(self, dark_mode):
         self.dark_mode = dark_mode
         self._setup_formats()
         self.rehighlight()
 
-    def _collect_triple_quote_ranges(self, text):
-        ranges = []
-        idx = 0
-        state = self.previousBlockState()
-        if state in (self.TRIPLE_DOUBLE_STATE, self.TRIPLE_SINGLE_STATE):
-            quote = '"""' if state == self.TRIPLE_DOUBLE_STATE else "'''"
-            end_idx = text.find(quote)
-            if end_idx == -1:
-                ranges.append((0, len(text)))
-                self.setCurrentBlockState(state)
-                return ranges
-            ranges.append((0, end_idx + 3))
-            idx = end_idx + 3
+    @staticmethod
+    def _closing_quote(text, quote, start):
         while True:
-            next_double = text.find('"""', idx)
-            next_single = text.find("'''", idx)
-            if next_double == -1 and next_single == -1:
-                break
-            if next_double != -1 and (next_single == -1 or next_double < next_single):
-                quote = '"""'
-                state = self.TRIPLE_DOUBLE_STATE
-                start_idx = next_double
-            else:
-                quote = "'''"
-                state = self.TRIPLE_SINGLE_STATE
-                start_idx = next_single
-            end_idx = text.find(quote, start_idx + 3)
-            if end_idx == -1:
-                ranges.append((start_idx, len(text) - start_idx))
-                self.setCurrentBlockState(state)
-                return ranges
-            ranges.append((start_idx, end_idx + 3 - start_idx))
-            idx = end_idx + 3
-        self.setCurrentBlockState(0)
-        return ranges
+            end = text.find(quote, start)
+            if end < 0:
+                return -1
+            backslashes = 0
+            index = end - 1
+            while index >= 0 and text[index] == "\\":
+                backslashes += 1
+                index -= 1
+            if backslashes % 2 == 0:
+                return end
+            start = end + len(quote)
 
     def highlightBlock(self, text):
-        triple_ranges = self._collect_triple_quote_ranges(text)
-        for pattern, format_name in self.rules:
+        self._begin_block(text)
+        self.setCurrentBlockState(0)
+        for pattern, name in self.rules:
             for match in pattern.finditer(text):
-                self.setFormat(
-                    match.start(),
-                    match.end() - match.start(),
-                    self.formats[format_name],
-                )
-        for start, length in triple_ranges:
-            if length > 0:
-                self.setFormat(start, length, self.formats["string"])
+                self.setFormat(match.start(), match.end() - match.start(), self.formats[name])
+        index = 0
+        previous = self.previousBlockState()
+        if 0 < previous <= len(self.multiline):
+            _, close, name = self.multiline[previous - 1]
+            end = self._closing_quote(text, close, 0)
+            index = len(text) if end < 0 else end + len(close)
+            self.setFormat(0, index, self.formats[name])
+            if end < 0:
+                self.setCurrentBlockState(previous)
+        while self._scan_re and index < len(text):
+            match = self._scan_re.search(text, index)
+            if not match:
+                break
+            start, opening = match.start(), match.group()
+            multiline = next(((state, close, name) for state, (opener, close, name) in enumerate(self.multiline, 1) if opener == opening), None)
+            if multiline:
+                state, close, name = multiline
+                end = self._closing_quote(text, close, match.end())
+                index = len(text) if end < 0 else end + len(close)
+                if end < 0:
+                    self.setCurrentBlockState(state)
+            elif opening == self._line_comment:
+                name, index = "comment", len(text)
+            else:
+                name = "string"
+                end = self._closing_quote(text, opening, match.end())
+                index = len(text) if end < 0 else end + len(opening)
+            self.setFormat(start, index - start, self.formats[name])
+        for match in self.TOKEN_RE.finditer(text):
+            self.setFormat(match.start(), match.end() - match.start(), self.formats["token"])
+
+
+class PythonHighlighter(FileTemplateHighlighter):
+    """Python highlighting for custom tokens and the interpreter preamble."""
+
+    def __init__(self, parent=None, dark_mode=True):
+        super().__init__(parent, dark_mode=dark_mode, language="python")

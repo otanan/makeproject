@@ -3,12 +3,19 @@ Template engine for MakeProject.
 Handles YAML parsing, token substitution, and file tree generation.
 """
 
-import re
+import ast
+import builtins
 import os
+import re
 import shutil
 import io
+import json
+import subprocess
+import sys
 import textwrap
-from contextlib import redirect_stdout
+import tokenize
+import uuid
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple, Callable
 from dataclasses import dataclass, field
@@ -52,6 +59,9 @@ class TokenContext(dict):
     def __init__(self, *args, python_tokens=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.python_tokens = python_tokens or {}
+
+    def copy(self):
+        return TokenContext(self, python_tokens=self.python_tokens.copy())
 
 
 class YAMLParseError(Exception):
@@ -216,7 +226,7 @@ def _normalize_implicit_token_keys(text: str) -> str:
     """Quote implicit folder keys that are token placeholders (e.g., - {mp:title}:)."""
     lines = []
     token_line = re.compile(
-        r'^(\s*-\s*)\{([mM][pP]\s*:[^}]+)\}(\s*:\s*)(.*)$'
+        r'^(\s*-\s*)\{\s*([mM][pP]\s*:[^}]+)\}(\s*:\s*)(.*)$'
     )
     for line in text.splitlines():
         match = token_line.match(line)
@@ -232,10 +242,10 @@ def _normalize_implicit_token_items(text: str) -> str:
     """Quote implicit file items that start with a token placeholder."""
     lines = []
     token_item = re.compile(
-        r'^(\s*-\s*)(\{[mM][pP]\s*:[^}]+\}[^#]*?)(\s*(?:#.*)?)$'
+        r'^(\s*-\s*)(\{\s*[mM][pP]\s*:[^}]+\}[^#]*?)(\s*(?:#.*)?)$'
     )
     token_key = re.compile(
-        r'^\s*-\s*\{[mM][pP]\s*:[^}]+\}\s*:\s*(#.*)?$'
+        r'^\s*-\s*\{\s*[mM][pP]\s*:[^}]+\}\s*:\s*(#.*)?$'
     )
     for line in text.splitlines():
         if token_key.match(line):
@@ -256,10 +266,25 @@ def _normalize_implicit_token_items(text: str) -> str:
 
 
 def preprocess_yaml(text: str) -> str:
-    """Preprocess YAML text: convert tabs to 2 spaces."""
-    text = text.replace('\t', '  ')
-    text = _normalize_implicit_token_keys(text)
-    return _normalize_implicit_token_items(text)
+    """Normalize structure without changing literal file/Python contents."""
+    lines = []
+    scalar_indent = None
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        ending = line[len(body):]
+        indentation = len(body) - len(body.lstrip(" \t"))
+        if scalar_indent is not None:
+            if not body.strip() or indentation > scalar_indent:
+                lines.append(line)
+                continue
+            scalar_indent = None
+        prefix = body[:indentation].replace("\t", "  ")
+        body = prefix + body[indentation:]
+        if re.search(r'[:\-]\s*[|>](?:[1-9][+-]?|[+-][1-9]?)?\s*(?:#.*)?$', body):
+            scalar_indent = len(prefix)
+        body = _normalize_implicit_token_items(_normalize_implicit_token_keys(body))
+        lines.append(body + ending)
+    return "".join(lines)
 
 
 def parse_yaml(text: str) -> Tuple[Optional[Dict], Optional[str]]:
@@ -279,7 +304,7 @@ def parse_yaml(text: str) -> Tuple[Optional[Dict], Optional[str]]:
         
         if line:
             return None, f"Invalid YAML on line {line}"
-    return None, f"Invalid YAML: {str(e)}"
+        return None, f"Invalid YAML: {str(e)}"
 
 
 def collect_template_references(text: str) -> List[TemplateReference]:
@@ -324,7 +349,7 @@ def _find_token_line_in_text(text: str, token_name: str) -> int | None:
     if not token_name:
         return None
     token_re = re.compile(
-        r'\{[mM][pP]\s*:\s*[^}]*\b' + re.escape(token_name) + r'\b',
+        r'\{\s*[mM][pP]\s*:\s*[^}]*\b' + re.escape(token_name) + r'\b',
         re.IGNORECASE,
     )
     alt_re = re.compile(
@@ -458,123 +483,272 @@ def _with_context_overrides(context: Dict[str, str], overrides: Dict[str, str]) 
     for key, value in overrides.items():
         new_context[key] = value
         new_context[key.lower()] = value
+        new_context.python_tokens.pop(key.lower(), None)
     return new_context
 
 
+_TOKEN_PREFIX = re.compile(r"\{\s*mp(?:\.py)?\s*[:}]", re.IGNORECASE)
+_PYTHON_START = re.compile(r"\{\s*mp\.py\s*([}:])", re.IGNORECASE)
+_PYTHON_END = re.compile(r"\{\s*/mp\.py\s*\}", re.IGNORECASE)
+_TOKEN = re.compile(r"\{\s*mp\s*:\s*([^}]+)\}", re.IGNORECASE)
+
+# This runner is intentionally stdlib-only: a selected Python environment does
+# not need MakeProject, PyQt, or PyYAML installed, including for a frozen app.
+_EXTERNAL_PYTHON_RUNNER = r'''
+import ast
+import contextlib
+import io
+import json
+import sys
+import textwrap
+
+payload = json.load(sys.stdin)
+namespace = {"context": payload["context"]}
+output = io.StringIO()
+try:
+    with contextlib.redirect_stdout(io.StringIO()):
+        try:
+            exec(compile(payload["preamble"], "<MakeProject preamble>", "exec"), namespace, namespace)
+        except Exception as exc:
+            raise RuntimeError("Python preamble error: " + str(exc)) from exc
+    namespace.pop("result", None)
+    code = payload["code"]
+    try:
+        compiled = compile(code, "<MakeProject snippet>", "eval")
+        expression = True
+    except SyntaxError:
+        tree = ast.parse(code, filename="<MakeProject snippet>", mode="exec")
+        if tree.body and isinstance(tree.body[-1], ast.Expr):
+            expression_node = tree.body[-1]
+            tree.body[-1] = ast.copy_location(ast.Assign(
+                targets=[ast.Name(id="__makeproject_value__", ctx=ast.Store())],
+                value=expression_node.value,
+            ), expression_node)
+        ast.fix_missing_locations(tree)
+        try:
+            compiled = compile(tree, "<MakeProject snippet>", "exec")
+        except SyntaxError as exc:
+            if "'return' outside function" not in str(exc):
+                raise
+            wrapped = "def __makeproject_block__():\n" + textwrap.indent(code, "    ")
+            wrapped += "\n__makeproject_value__ = __makeproject_block__()"
+            compiled = compile(wrapped, "<MakeProject snippet>", "exec")
+        expression = False
+    with contextlib.redirect_stdout(output):
+        if expression:
+            value = eval(compiled, namespace, namespace)
+        else:
+            exec(compiled, namespace, namespace)
+            value = namespace.get("result", namespace.get("__makeproject_value__"))
+    if value is None and output.tell():
+        value = output.getvalue().rstrip("\n")
+    response = {"value": value}
+except BaseException as exc:
+    response = {"error": type(exc).__name__ + ": " + str(exc)}
+sys.stdout.write(json.dumps(response, default=str))
+'''
+
+
+def _execute_external_python(code: str, context: Dict[str, str], interpreter: Path):
+    payload = json.dumps({
+        "code": code,
+        "context": dict(context),
+        "preamble": library.get_python_preamble(),
+    })
+    try:
+        completed = subprocess.run(
+            [str(interpreter), "-c", _EXTERNAL_PYTHON_RUNNER],
+            input=payload,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Python snippet exceeded the 10-second execution limit.") from exc
+    except OSError as exc:
+        raise RuntimeError(f'Cannot run Python interpreter "{interpreter}": {exc}') from exc
+    if completed.returncode:
+        detail = completed.stderr.strip() or f"exit code {completed.returncode}"
+        raise RuntimeError(f"Python interpreter failed: {detail}")
+    try:
+        response = json.loads(completed.stdout)
+    except ValueError as exc:
+        raise RuntimeError("Python interpreter returned invalid output.") from exc
+    if "error" in response:
+        raise RuntimeError(response["error"])
+    return response.get("value")
+
+
+@lru_cache(maxsize=256)
+def _compile_python(code: str):
+    """Compile once; blocks may end with an expression or set ``result``."""
+    try:
+        return compile(code, "<MakeProject snippet>", "eval"), True
+    except SyntaxError:
+        tree = ast.parse(code, filename="<MakeProject snippet>", mode="exec")
+        if tree.body and isinstance(tree.body[-1], ast.Expr):
+            expression = tree.body[-1]
+            tree.body[-1] = ast.copy_location(ast.Assign(
+                targets=[ast.Name(id="__makeproject_value__", ctx=ast.Store())],
+                value=expression.value,
+            ), expression)
+        ast.fix_missing_locations(tree)
+        try:
+            return compile(tree, "<MakeProject snippet>", "exec"), False
+        except SyntaxError as exc:
+            if "'return' outside function" not in str(exc):
+                raise
+            # Documented block syntax also accepts an explicit return.
+            wrapped = "def __makeproject_block__():\n" + textwrap.indent(code, "    ")
+            wrapped += "\n__makeproject_value__ = __makeproject_block__()"
+            return compile(wrapped, "<MakeProject snippet>", "exec"), False
+
+
+def _execute_python(code: str, context: Dict[str, str]):
+    code = textwrap.dedent(code).strip()
+    interpreter = library.get_python_interpreter_path()
+    # sys.executable points to MakeProject.app in a PyInstaller bundle; never
+    # launch it as if it were a Python interpreter. Keep distinct venv paths
+    # distinct: their executable symlinks may resolve to the same system binary.
+    current_interpreter = Path(sys.executable)
+    use_current = interpreter.absolute() == current_interpreter.absolute()
+    if getattr(sys, "frozen", False):
+        use_current = use_current or interpreter.resolve() == current_interpreter.resolve()
+    if not use_current:
+        return _execute_external_python(code, context, interpreter)
+    compiled, expression = _compile_python(code)
+    output = io.StringIO()
+
+    def capture_print(*args, **kwargs):
+        if kwargs.get("file") is None or kwargs.get("file") is sys.stdout:
+            kwargs["file"] = output
+        return builtins.print(*args, **kwargs)
+
+    # redirect_stdout changes process-wide state and corrupts simultaneous previews.
+    # A private builtins mapping captures this snippet's print calls and helpers.
+    python_builtins = vars(builtins).copy()
+    python_builtins["print"] = capture_print
+    namespace = {"__builtins__": python_builtins, "context": context}
+    preamble = library.get_python_preamble()
+    if isinstance(preamble, str) and preamble.strip():
+        try:
+            exec(compile(preamble, "<MakeProject preamble>", "exec"), namespace, namespace)
+        except (Exception, SystemExit) as exc:
+            raise RuntimeError(f"Python preamble error: {exc}") from exc
+        output.seek(0)
+        output.truncate(0)
+    # A preamble's result variable is not the result of every subsequent snippet.
+    namespace.pop("result", None)
+    try:
+        if expression:
+            value = eval(compiled, namespace, namespace)
+        else:
+            exec(compiled, namespace, namespace)
+            value = namespace.get("result", namespace.get("__makeproject_value__"))
+    except SystemExit as exc:
+        raise RuntimeError(f"Python snippet requested exit: {exc}") from exc
+    if value is None and output.tell():
+        return output.getvalue().rstrip("\n")
+    return value
+
+
+def _python_expression_end(text: str, start: int) -> int:
+    """Find the closing brace using Python's lexer, respecting strings/f-strings."""
+    # Feed only lines reached by this token, not a copy/scan of the entire tail.
+    offsets = [start]
+
+    def readline():
+        position = offsets[-1]
+        if position >= len(text):
+            return ""
+        newline = text.find("\n", position)
+        end = len(text) if newline < 0 else newline + 1
+        offsets.append(end)
+        return text[position:end]
+
+    depth = 0
+    try:
+        for token in tokenize.generate_tokens(readline):
+            if token.type != tokenize.OP:
+                continue
+            if token.string == "{":
+                depth += 1
+            elif token.string == "}":
+                if depth == 0:
+                    return offsets[token.start[0] - 1] + token.start[1]
+                depth -= 1
+    except (tokenize.TokenError, IndentationError, SyntaxError) as exc:
+        raise YAMLParseError(f"Invalid or unclosed Python token: {exc}") from exc
+    raise YAMLParseError("Unclosed Python token; expected '}'.")
+
+
+def _format_python_value(value, *, expression=False) -> str:
+    if value is None:
+        return ""
+    if not expression and isinstance(value, (list, dict)):
+        return yaml.dump(value, default_flow_style=False, allow_unicode=True).rstrip("\n")
+    return str(value)
+
+
 def substitute_tokens(text: str, context: Dict[str, str]) -> str:
-    """
-    Substitute tokens in text.
-    - {mp:TokenName} uses the token context (case-insensitive)
-      (if the token is marked as python, it will be evaluated)
-    - {mp.py: <expr>} evaluates a Python expression
-    - {mp.py}<code>{/mp.py} executes Python code (multi-line supported)
-    """
-    python_preamble = library.get_python_preamble()
-    has_preamble = isinstance(python_preamble, str) and python_preamble.strip()
+    """Render text tokens and Python expressions/blocks in a file or YAML value."""
+    if not text or not _TOKEN_PREFIX.search(text):
+        return text
 
-    def run_python(code: str, is_expression: bool):
-        exec_context = {"__builtins__": __builtins__, "context": context}
-
-        if has_preamble:
-            try:
-                with redirect_stdout(io.StringIO()):
-                    exec(python_preamble, exec_context, exec_context)
-            except Exception as exc:
-                raise RuntimeError(f"Python preamble error: {exc}") from exc
-
-        if is_expression:
-            output = io.StringIO()
-            with redirect_stdout(output):
-                result = eval(code, exec_context, exec_context)
-            if result is None:
-                stdout_value = output.getvalue()
-                return stdout_value.rstrip("\n") if stdout_value else ""
-            return str(result)
-
-        output = io.StringIO()
-        with redirect_stdout(output):
-            exec(code, exec_context, exec_context)
-        stdout_value = output.getvalue()
-        if "result" in exec_context:
-            return exec_context.get("result")
-        if stdout_value:
-            return stdout_value.rstrip("\n")
-        return None
-
-    def replace_python_block(match):
-        code = textwrap.dedent(match.group(1)).strip("\n")
+    pieces = []
+    cursor = 0
+    line = 1
+    token_start = _PYTHON_START.search(text, cursor)
+    while token_start:
+        pieces.append(text[cursor:token_start.start()])
+        start = token_start.end()
+        line += text.count("\n", cursor, token_start.start())
         try:
-            value = run_python(code, is_expression=False)
-            if value is None:
-                return ""
-            if isinstance(value, (list, dict)):
-                return yaml.dump(value, default_flow_style=False, allow_unicode=True).rstrip("\n")
-            return "" if value is None else str(value)
+            if token_start.group(1) == "}":
+                end_match = _PYTHON_END.search(text, start)
+                if end_match is None:
+                    raise YAMLParseError("Unclosed Python block; expected '{/mp.py}'.")
+                code = text[start:end_match.start()]
+                cursor = end_match.end()
+                expression = False
+            else:
+                end = _python_expression_end(text, start)
+                code = text[start:end]
+                cursor = end + 1
+                expression = "\n" not in code.strip()
+            value = _execute_python(code, context)
+            pieces.append(_format_python_value(value, expression=expression))
         except Exception as exc:
-            raise YAMLParseError(f"Python token error: {exc}") from exc
+            message = exc.message if isinstance(exc, YAMLParseError) else f"Python token error: {exc}"
+            raise YAMLParseError(message, line=line) from exc
+        line += text.count("\n", token_start.start(), cursor)
+        token_start = _PYTHON_START.search(text, cursor)
+    pieces.append(text[cursor:])
+    rendered = "".join(pieces)
 
-    def replace_python_expr(match):
-        code = match.group(1).strip()
-        try:
-            return run_python(code, is_expression=True)
-        except Exception as exc:
-            raise YAMLParseError(f"Python token error: {exc}") from exc
-
-    def replace_custom_token(token_name: str, default_text: str):
-        python_tokens = getattr(context, "python_tokens", {})
+    def replace_token(match):
+        token_name = match.group(1).strip()
         lookup = token_name.lower()
+        python_tokens = getattr(context, "python_tokens", {})
         if lookup in python_tokens:
             code = python_tokens[lookup]
             try:
-                if "\n" in code:
-                    value = run_python(textwrap.dedent(code).strip("\n"), is_expression=False)
-                    if value is None:
-                        return ""
-                    if isinstance(value, (list, dict)):
-                        return yaml.dump(
-                            value,
-                            default_flow_style=False,
-                            allow_unicode=True,
-                        ).rstrip("\n")
-                    return "" if value is None else str(value)
-                stripped = code.strip()
-                if not stripped:
+                if not code.strip():
                     return ""
-                try:
-                    return run_python(stripped, is_expression=True)
-                except SyntaxError:
-                    value = run_python(textwrap.dedent(code).strip("\n"), is_expression=False)
-                    if value is None:
-                        return ""
-                    if isinstance(value, (list, dict)):
-                        return yaml.dump(
-                            value,
-                            default_flow_style=False,
-                            allow_unicode=True,
-                        ).rstrip("\n")
-                    return "" if value is None else str(value)
+                value = _execute_python(code, context)
+                expression = "\n" not in code.strip() and _compile_python(code.strip())[1]
+                return _format_python_value(value, expression=expression)
             except Exception as exc:
-                raise YAMLParseError(f"Python token error: {exc}") from exc
+                line = rendered.count("\n", 0, match.start()) + 1
+                raise YAMLParseError(f'Python token "{token_name}" error: {exc}', line=line) from exc
         if lookup in context:
-            return context.get(lookup, default_text)
-        raise YAMLParseError(f'Unknown token "{token_name}".')
+            value = context[lookup]
+            return "" if value is None else str(value)
+        line = rendered.count("\n", 0, match.start()) + 1
+        raise YAMLParseError(f'Unknown token "{token_name}".', line=line)
 
-    def replace_token(match):
-        token_name = match.group(1)
-        # Case-insensitive lookup
-        return replace_custom_token(token_name, match.group(0))
-
-    # Process python block tokens first.
-    text = re.sub(
-        r'\{mp\.py\s*\}([\s\S]*?)\{\/mp\.py\s*\}',
-        replace_python_block,
-        text,
-        flags=re.IGNORECASE,
-    )
-    # Process python expression tokens.
-    text = re.sub(r'\{mp\.py\s*:\s*([^}]+)\}', replace_python_expr, text, flags=re.IGNORECASE)
-    # Pattern matches {mp:TokenName} - case insensitive on mp
-    return re.sub(r'\{[mM][pP]:([^}]+)\}', replace_token, text)
+    return _TOKEN.sub(replace_token, rendered)
 
 
 def sanitize_filename(name: str) -> str:
@@ -596,9 +770,83 @@ def sanitize_filename(name: str) -> str:
 
 
 def get_file_template_content(template_name: str) -> str:
-    """Get the content of a named file template."""
-    templates = library.load_file_templates()
-    return templates.get(template_name, "")
+    """Read only the requested text template, rather than the whole library."""
+    content = library.get_file_template(template_name)
+    if content is None:
+        raise YAMLParseError(f'File template "{template_name}" not found or unreadable.')
+    if isinstance(content, bytes):
+        raise YAMLParseError(f'File template "{template_name}" contains binary data.')
+    return content
+
+
+def _file_template_node(
+    template_name: str,
+    filename: str,
+    context: Dict[str, str],
+    source_template: str | None,
+    allow_missing_templates: bool,
+) -> FileNode:
+    template_path = library.get_file_template_path(template_name)
+    is_binary = Path(template_name).suffix.lower() in BINARY_EXTENSIONS
+    if template_path is None or not template_path.is_file():
+        if not allow_missing_templates:
+            raise YAMLParseError(f'File template "{template_name}" not found.')
+        content = b"" if is_binary else ""
+    else:
+        try:
+            raw_content = template_path.read_bytes()
+        except OSError as exc:
+            raise YAMLParseError(f'Cannot read file template "{template_name}": {exc}') from exc
+        if is_binary:
+            content = raw_content
+        else:
+            try:
+                template_content = raw_content.decode("utf-8")
+            except UnicodeDecodeError:
+                content = raw_content
+                is_binary = True
+            else:
+                try:
+                    content = substitute_tokens(template_content, _with_file_context(context, filename))
+                except Exception as exc:
+                    raise _decorate_template_error(exc, template_name, template_content, "file template") from exc
+    return FileNode(
+        name=filename,
+        content=content,
+        source_template=source_template,
+        is_binary=is_binary,
+    )
+
+
+def _folder_template_nodes(
+    folder_name: str,
+    context: Dict[str, str],
+    source_template: str | None,
+    allow_missing_templates: bool,
+) -> List[FileNode]:
+    folder_name = folder_name.replace("\\", "/")
+    folder_path = library.get_file_template_path(folder_name)
+    if folder_path is None or not folder_path.is_dir():
+        if allow_missing_templates:
+            return []
+        raise YAMLParseError(f'Folder template "{folder_name}" not found.')
+    nodes = []
+    folders = {(): nodes}
+    for template_name in library.get_file_templates_in_folder(folder_name):
+        relative = Path(template_name).relative_to(Path(folder_name)).parts
+        parent = nodes
+        for index, part in enumerate(relative[:-1], start=1):
+            key = relative[:index]
+            if key not in folders:
+                folder = FileNode(name=sanitize_filename(part), is_folder=True, source_template=source_template)
+                parent.append(folder)
+                folders[key] = folder.children
+            parent = folders[key]
+        parent.append(_file_template_node(
+            template_name, sanitize_filename(relative[-1]), context,
+            source_template, allow_missing_templates,
+        ))
+    return nodes
 
 
 def _extract_file_items(yaml_data: Optional[Any]) -> Optional[List[Any]]:
@@ -701,44 +949,23 @@ def _normalize_token_value(value: Any) -> str:
 
 
 def _run_python_items(code: str, context: Dict[str, str], template_name: str) -> List[Any]:
-    """Execute python block and return a list of YAML items."""
-    code = textwrap.dedent(code).strip("\n")
-    exec_context = {"__builtins__": __builtins__, "context": context}
-    python_preamble = library.get_python_preamble()
-    output = io.StringIO()
-    if isinstance(python_preamble, str) and python_preamble.strip():
-        try:
-            with redirect_stdout(io.StringIO()):
-                exec(python_preamble, exec_context, exec_context)
-        except Exception as exc:
-            raise YAMLParseError(
-                f'Python preamble error in "{template_name}": {exc}'
-            ) from exc
+    """Execute Python using the same result/print conventions as file snippets."""
     try:
-        with redirect_stdout(output):
-            exec(code, exec_context, exec_context)
+        result = _execute_python(code, context)
     except Exception as exc:
         raise YAMLParseError(f'Python item error in "{template_name}": {exc}') from exc
-
-    if "result" in exec_context:
-        result = exec_context.get("result")
-        if result is None:
-            return []
-        if not isinstance(result, list):
-            raise YAMLParseError(f'Python item "result" must be a list in "{template_name}".')
-        return result
-
-    stdout_value = output.getvalue().strip()
-    if not stdout_value:
+    if result is None:
         return []
-
-    data, error = parse_yaml(stdout_value)
-    if error:
-        raise YAMLParseError(f'Invalid YAML from python block in "{template_name}": {error}')
-    items = _extract_file_items(data)
-    if items is None:
-        raise YAMLParseError(f'Python block output must be a list in "{template_name}".')
-    return items
+    if isinstance(result, list):
+        return result
+    if isinstance(result, str):
+        data, error = parse_yaml(result)
+        if error:
+            raise YAMLParseError(f'Invalid YAML from python block in "{template_name}": {error}')
+        items = _extract_file_items(data)
+        if items is not None:
+            return items
+    raise YAMLParseError(f'Python block must produce a list in "{template_name}".')
 
 
 def _with_file_context(context: Dict[str, str], filename: str) -> TokenContext:
@@ -819,206 +1046,51 @@ def _process_file_item(
             ) from exc
     
     if 'file_template' in item:
-        filename_value = _normalize_token_value(item['file_template'])
-        template_name = substitute_tokens(filename_value, context).strip()
+        template_name = substitute_tokens(_normalize_token_value(item['file_template']), context).strip()
         if not template_name:
             return []
-        # Extract just the base filename (e.g., "foo/bar" -> "bar")
-        from pathlib import Path
-        base_filename = Path(template_name).name
-        filename = sanitize_filename(base_filename)
-        file_context = _with_file_context(context, filename)
-
-        # Check if this is a binary file (by extension)
-        file_extension = Path(template_name).suffix.lower()
-        is_binary = file_extension in BINARY_EXTENSIONS
-
-        if is_binary:
-            # For binary files, read as bytes and copy directly without token substitution
-            template_path = library.get_file_template_path(template_name)
-            if template_path and template_path.exists():
-                content = template_path.read_bytes()
-            else:
-                content = b""
-        else:
-            # For text files, do normal token substitution
-            template_content = get_file_template_content(template_name)
-            try:
-                content = substitute_tokens(template_content, file_context)
-            except Exception as exc:
-                raise _decorate_template_error(
-                    exc,
-                    template_name,
-                    template_content,
-                    "file template",
-                ) from exc
-
-        return [FileNode(
-            name=filename,
-            content=content,
-            is_folder=False,
-            source_template=source_template,
-            is_binary=is_binary,
+        filename = sanitize_filename(Path(template_name).name)
+        return [_file_template_node(
+            template_name, filename, context, source_template, allow_missing_templates,
         )]
 
     if 'folder_template' in item:
-        folder_value = _normalize_token_value(item['folder_template'])
-        folder_name = substitute_tokens(folder_value, context).strip()
+        folder_name = substitute_tokens(_normalize_token_value(item['folder_template']), context).strip()
         if not folder_name:
             return []
-
-        # Get all file templates in this folder
-        template_names = library.get_file_templates_in_folder(folder_name)
-        if not template_names:
-            return []
-
-        # Create a FileNode for each template in the folder
-        nodes = []
-        for template_name in template_names:
-            # Extract the base filename (remove folder prefix)
-            # e.g., "foo/bar1" -> "bar1"
-            base_filename = template_name.split('/', 1)[-1] if '/' in template_name else template_name
-            filename = sanitize_filename(base_filename)
-            file_context = _with_file_context(context, filename)
-
-            # Check if this is a binary file
-            from pathlib import Path
-            file_extension = Path(template_name).suffix.lower()
-            is_binary = file_extension in BINARY_EXTENSIONS
-
-            if is_binary:
-                # For binary files, read as bytes and copy directly
-                template_path = library.get_file_template_path(template_name)
-                if template_path and template_path.exists():
-                    content = template_path.read_bytes()
-                else:
-                    content = b""
-            else:
-                # For text files, do normal token substitution
-                template_content = get_file_template_content(template_name)
-                try:
-                    content = substitute_tokens(template_content, file_context)
-                except Exception as exc:
-                    raise _decorate_template_error(
-                        exc,
-                        template_name,
-                        template_content,
-                        "file template",
-                    ) from exc
-
-            nodes.append(FileNode(
-                name=filename,
-                content=content,
-                is_folder=False,
-                source_template=source_template,
-                is_binary=is_binary,
-            ))
-
-        return nodes
+        return _folder_template_nodes(folder_name, context, source_template, allow_missing_templates)
 
     if 'file' in item:
-        # It's a file
-        filename = substitute_tokens(_normalize_token_value(item['file']), context)
-        filename = sanitize_filename(filename)
-        file_context = _with_file_context(context, filename)
-        
-        # Get content
-        content = ""
-        if 'content' in item:
-            content = substitute_tokens(str(item['content']), file_context)
-        elif 'template' in item:
-            template_name = item['template']
-            template_content = get_file_template_content(template_name)
-            try:
-                content = substitute_tokens(template_content, file_context)
-            except Exception as exc:
-                raise _decorate_template_error(
-                    exc,
-                    template_name,
-                    template_content,
-                    "file template",
-                ) from exc
-        
-        return [FileNode(
-            name=filename,
-            content=content,
-            is_folder=False,
-            source_template=source_template,
-        )]
-    
-    elif 'folder' in item:
-        # It's a folder
-        foldername = substitute_tokens(_normalize_token_value(item['folder']), context)
-        foldername = sanitize_filename(foldername)
+        filename = sanitize_filename(substitute_tokens(_normalize_token_value(item['file']), context))
+        if 'content' not in item and 'template' in item:
+            template_name = substitute_tokens(_normalize_token_value(item['template']), context).strip()
+            return [_file_template_node(
+                template_name, filename, context, source_template, allow_missing_templates,
+            )]
+        content = substitute_tokens(_normalize_token_value(item.get('content', '')), _with_file_context(context, filename))
+        return [FileNode(name=filename, content=content, source_template=source_template)]
 
-        folder = FileNode(
-            name=foldername,
-            is_folder=True,
-            source_template=source_template,
-        )
-
-        # Check if folder has a template property to populate it with file templates
+    if 'folder' in item:
+        foldername = sanitize_filename(substitute_tokens(_normalize_token_value(item['folder']), context))
+        folder = FileNode(name=foldername, is_folder=True, source_template=source_template)
         if 'template' in item:
-            folder_template = item['template']
-            template_names = library.get_file_templates_in_folder(folder_template)
-
-            for template_name in template_names:
-                # Extract the base filename (remove folder prefix)
-                base_filename = template_name.split('/', 1)[-1] if '/' in template_name else template_name
-                filename = sanitize_filename(base_filename)
-                file_context = _with_file_context(context, filename)
-
-                # Check if this is a binary file
-                from pathlib import Path
-                file_extension = Path(template_name).suffix.lower()
-                is_binary = file_extension in BINARY_EXTENSIONS
-
-                if is_binary:
-                    # For binary files, read as bytes and copy directly
-                    template_path = library.get_file_template_path(template_name)
-                    if template_path and template_path.exists():
-                        content = template_path.read_bytes()
-                    else:
-                        content = b""
-                else:
-                    # For text files, do normal token substitution
-                    template_content = get_file_template_content(template_name)
-                    try:
-                        content = substitute_tokens(template_content, file_context)
-                    except Exception as exc:
-                        raise _decorate_template_error(
-                            exc,
-                            template_name,
-                            template_content,
-                            "file template",
-                        ) from exc
-
-                folder.children.append(FileNode(
-                    name=filename,
-                    content=content,
-                    is_folder=False,
-                    source_template=source_template,
-                    is_binary=is_binary,
-                ))
-
-        # Process contents
+            template_name = substitute_tokens(_normalize_token_value(item['template']), context).strip()
+            folder.children.extend(_folder_template_nodes(
+                template_name, context, source_template, allow_missing_templates,
+            ))
         contents = item.get('contents', [])
         if isinstance(contents, list):
             folder.children.extend(_collect_nodes(
-                contents,
-                context,
-                include_stack,
-                source_template=source_template,
+                contents, context, include_stack, source_template=source_template,
                 allow_missing_templates=allow_missing_templates,
             ))
-
         return [folder]
 
     if len(item) == 1:
         key, value = next(iter(item.items()))
         key_text = _normalize_token_value(key)
         token_probe = None
-        if re.search(r'\{[mM][pP]\s*:', key_text):
+        if re.search(r'\{\s*[mM][pP]\s*:', key_text):
             token_probe = key_text
         elif re.match(r'^[mM][pP]\s*:', key_text):
             token_probe = f"{{{key_text}}}"
@@ -1050,16 +1122,21 @@ def generate_project(
     output_path: Path | str,
     progress_callback: Optional[Callable[[int, int], None]] = None,
     conflict_callback: Optional[Callable[[Path, Path, bool], str]] = None,
+    cancellation_callback: Optional[Callable[[], bool]] = None,
 ) -> Tuple[bool, str]:
     """
     Generate the project files to disk.
     Generates children of root directly into output_path (no project folder wrapper).
     Returns (success, message).
     """
-    output_path = Path(output_path)
+    output_path = Path(output_path).expanduser().resolve()
 
     class GenerationCancelled(Exception):
         pass
+
+    def check_cancelled():
+        if cancellation_callback and cancellation_callback():
+            raise GenerationCancelled()
 
     def _next_available_path(path: Path) -> Path:
         stem = path.stem
@@ -1072,54 +1149,108 @@ def generate_project(
                 return candidate
             index += 1
 
+    def write_file_atomically(node: FileNode, target_path: Path, overwrite_directory: bool):
+        """Keep the previous file intact until the complete replacement is ready."""
+        temporary = target_path.parent / f".makeproject-{uuid.uuid4().hex}.tmp"
+        directory_backup = None
+        try:
+            # O_EXCL avoids a name race; 0666 observes the user's process umask.
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            with os.fdopen(descriptor, "wb") as stream:
+                if target_path.is_file() and not target_path.is_symlink():
+                    os.fchmod(stream.fileno(), target_path.stat().st_mode & 0o7777)
+                content = node.content if isinstance(node.content, bytes) else node.content.encode("utf-8")
+                stream.write(content)
+            check_cancelled()
+            if overwrite_directory and target_path.is_dir() and not target_path.is_symlink():
+                # Preserve the directory for rollback until the staged file is installed.
+                directory_backup = target_path.parent / f".makeproject-backup-{uuid.uuid4().hex}"
+                target_path.rename(directory_backup)
+            try:
+                os.replace(temporary, target_path)
+            except BaseException:
+                if directory_backup is not None and not target_path.exists():
+                    directory_backup.rename(target_path)
+                    directory_backup = None
+                raise
+            if directory_backup is not None:
+                shutil.rmtree(directory_backup)
+        finally:
+            temporary.unlink(missing_ok=True)
+
     try:
+        def validate_node(node: FileNode):
+            if (
+                not isinstance(node.name, str)
+                or node.name in ("", ".", "..")
+                or Path(node.name).name != node.name
+                or "\x00" in node.name
+                or "\\" in node.name
+            ):
+                raise ValueError(f"Invalid generated filename: {node.name!r}")
+            for child in node.children:
+                validate_node(child)
+
+        # Validate the entire tree before creating any files.
+        for child in root.children:
+            validate_node(child)
         total_files = root.file_count()
         files_created = [0]  # Use list to allow modification in nested function
         
         def create_node(node: FileNode, parent_path: Path):
+            check_cancelled()
             current_path = parent_path / node.name
             
             if node.is_folder:
                 if current_path.exists() and conflict_callback:
                     decision = conflict_callback(current_path, output_path, True)
+                    check_cancelled()
                     if decision == "cancel":
                         raise GenerationCancelled()
                     if decision == "skip":
                         return
+                    if decision == "keep":
+                        current_path = _next_available_path(current_path)
                     if decision == "overwrite":
-                        if current_path.is_dir():
+                        if current_path.is_dir() and not current_path.is_symlink():
                             shutil.rmtree(current_path)
                         else:
                             current_path.unlink()
                     elif decision == "merge" and current_path.is_file():
                         current_path.unlink()
 
+                if current_path.is_symlink():
+                    raise ValueError(f"Cannot generate through a symbolic link: {current_path}")
+                check_cancelled()
                 current_path.mkdir(parents=True, exist_ok=True)
                 for child in node.children:
                     create_node(child, current_path)
             else:
                 target_path = current_path
+                overwrite_confirmed = False
                 if target_path.exists() and conflict_callback:
                     decision = conflict_callback(target_path, output_path, False)
+                    check_cancelled()
                     if decision == "cancel":
                         raise GenerationCancelled()
                     if decision == "keep":
                         target_path = _next_available_path(target_path)
                     if decision == "skip":
                         return
+                    overwrite_confirmed = decision == "overwrite"
+                if target_path.is_symlink() and not overwrite_confirmed:
+                    raise ValueError(f"Cannot write through a symbolic link: {target_path}")
+                check_cancelled()
                 # Ensure parent exists
                 target_path.parent.mkdir(parents=True, exist_ok=True)
-                # Write binary or text content appropriately
-                if node.is_binary or isinstance(node.content, bytes):
-                    target_path.write_bytes(node.content)
-                else:
-                    target_path.write_text(node.content, encoding='utf-8')
+                write_file_atomically(node, target_path, overwrite_confirmed)
                 files_created[0] += 1
                 
                 if progress_callback:
                     progress_callback(files_created[0], total_files)
         
         # Generate children directly into output_path (skip root wrapper)
+        check_cancelled()
         for child in root.children:
             create_node(child, output_path)
         

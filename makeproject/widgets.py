@@ -5,7 +5,7 @@ Custom widgets for MakeProject.
 - LineNumberArea: Line number gutter for the editor
 """
 
-from PyQt6.QtCore import Qt, QRect, QSize, pyqtSignal, QPropertyAnimation, QEasingCurve, pyqtProperty, QTimer
+from PyQt6.QtCore import Qt, QEvent, QRect, QSize, pyqtSignal, QPropertyAnimation, QEasingCurve, pyqtProperty, QTimer
 from PyQt6.QtGui import QPainter, QColor, QTextCursor, QKeyEvent, QTextFormat
 from PyQt6.QtWidgets import (
     QWidget, QPlainTextEdit, QTextEdit, QFrame, QLabel
@@ -122,6 +122,7 @@ class IndentTextEdit(QPlainTextEdit):
         
         self.line_number_area = LineNumberArea(self)
         self._indent_size = max(1, indent_size)
+        self._comment_prefix = "#"
         self._placeholder_text = ""
         self._placeholder_label = QLabel(self.viewport())
         self._placeholder_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -186,6 +187,8 @@ class IndentTextEdit(QPlainTextEdit):
         )
         # Repaint the line number area
         self.line_number_area.update()
+        self.setTabStopDistance(self.fontMetrics().horizontalAdvance(" ") * self._indent_size)
+        self._update_placeholder_style()
     
     def line_number_area_width(self):
         """Calculate the width needed for line numbers."""
@@ -220,11 +223,6 @@ class IndentTextEdit(QPlainTextEdit):
                                                 cr.height()))
         self._position_placeholder()
 
-    def showEvent(self, event):
-        """Ensure placeholder visibility updates when the editor becomes visible."""
-        super().showEvent(event)
-        self._update_placeholder_visibility()
-    
     def line_number_area_paint_event(self, event):
         """Paint the line numbers in the gutter."""
         painter = QPainter(self.line_number_area)
@@ -324,79 +322,82 @@ class IndentTextEdit(QPlainTextEdit):
         self._warning_line = line
         self.line_number_area.update()
     
+    def event(self, event):
+        if event.type() == QEvent.Type.ShortcutOverride:
+            modifiers = event.modifiers()
+            if modifiers in (
+                Qt.KeyboardModifier.ControlModifier,
+                Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+            ) and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                event.accept()
+                return True
+        return super().event(event)
+
     def keyPressEvent(self, event: QKeyEvent):
-        """Handle special key presses: Tab, Enter, Cmd+Delete, Cmd+/, Cmd+[, Cmd+]."""
+        """Keep native text behavior except for explicit code editor commands."""
+        if self.isReadOnly():
+            super().keyPressEvent(event)
+            return
         modifiers = event.modifiers()
-        is_cmd = modifiers & Qt.KeyboardModifier.ControlModifier  # Cmd on macOS maps to Control
-        
-        # Cmd+Backspace - delete to start of line (content to the left of cursor)
-        if is_cmd and event.key() == Qt.Key.Key_Backspace:
+        command = Qt.KeyboardModifier.ControlModifier  # Command on macOS in Qt.
+        shift = Qt.KeyboardModifier.ShiftModifier
+        alt = Qt.KeyboardModifier.AltModifier
+        key = event.key()
+        if modifiers in (command, command | shift):
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self._insert_line(above=bool(modifiers & shift))
+                return
+            if key == Qt.Key.Key_L and modifiers == command:
+                self._select_line()
+                return
+            if key == Qt.Key.Key_K and modifiers == command | shift:
+                self._delete_lines()
+                return
+            if modifiers == command:
+                actions = {
+                    Qt.Key.Key_Backspace: self._delete_to_line_start,
+                    Qt.Key.Key_Delete: self._delete_to_line_end,
+                    Qt.Key.Key_Slash: self._toggle_comment,
+                    Qt.Key.Key_BracketLeft: self._unindent_line,
+                    Qt.Key.Key_BracketRight: self._indent_line,
+                }
+                if key in actions:
+                    actions[key]()
+                    return
+        if modifiers in (alt, alt | shift) and key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            self._move_lines(-1 if key == Qt.Key.Key_Up else 1, duplicate=bool(modifiers & shift))
+            return
+        if key == Qt.Key.Key_Backtab or (key == Qt.Key.Key_Tab and modifiers == shift):
+            self._unindent_line()
+            return
+        if key == Qt.Key.Key_Tab and modifiers == Qt.KeyboardModifier.NoModifier:
             cursor = self.textCursor()
             if cursor.hasSelection():
-                super().keyPressEvent(event)
-                return
-            if cursor.positionInBlock() == 0:
-                if cursor.position() > 0:
-                    cursor.deletePreviousChar()
-                    self.setTextCursor(cursor)
-                return
-            self._delete_to_line_start()
+                self._indent_line()
+            else:
+                self.insertPlainText(" " * (self._indent_size - cursor.positionInBlock() % self._indent_size))
             return
-        
-        # Cmd+Delete - delete to end of line (content to the right of cursor)
-        if is_cmd and event.key() == Qt.Key.Key_Delete:
-            self._delete_to_line_end()
-            return
-        
-        # Cmd+/ - toggle comment
-        if is_cmd and event.key() == Qt.Key.Key_Slash:
-            self._toggle_comment()
-            return
-        
-        # Cmd+[ - unindent (remove spaces from start)
-        if is_cmd and event.key() == Qt.Key.Key_BracketLeft:
-            self._unindent_line()
-            return
-        
-        # Cmd+] - indent (add spaces to start)
-        if is_cmd and event.key() == Qt.Key.Key_BracketRight:
-            self._indent_line()
-            return
-        
-        # Tab - insert spaces (match previous indent on blank line)
-        if event.key() == Qt.Key.Key_Tab:
-            if self._handle_tab_indent():
-                return
-            self.insertPlainText(" " * self._indent_size)
-            return
-        
-        # Shift+Tab - unindent
-        if event.key() == Qt.Key.Key_Backtab:
-            self._unindent_line()
-            return
-
-        # Left/Right - treat indentation spaces as tab stops
-        if event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
-            if self._handle_indent_navigation(event):
-                return
-        
-        # Enter - preserve current line indentation
-        if event.key() == Qt.Key.Key_Return or event.key() == Qt.Key.Key_Enter:
+        if key == Qt.Key.Key_Backspace and modifiers == Qt.KeyboardModifier.NoModifier:
             cursor = self.textCursor()
-            current_line = cursor.block().text()
-            
-            # Extract leading whitespace
-            indent = ""
-            for char in current_line:
-                if char in (' ', '\t'):
-                    indent += char
-                else:
-                    break
-            
-            # Insert newline with same indentation
-            cursor.insertText('\n' + indent)
+            prefix = cursor.block().text()[:cursor.positionInBlock()]
+            if not cursor.hasSelection() and prefix and not prefix.strip(" "):
+                count = cursor.positionInBlock() % self._indent_size or self._indent_size
+                cursor.movePosition(QTextCursor.MoveOperation.Left, QTextCursor.MoveMode.KeepAnchor, count)
+                cursor.removeSelectedText()
+                self.setTextCursor(cursor)
+                return
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and modifiers in (Qt.KeyboardModifier.NoModifier, shift):
+            cursor = self.textCursor()
+            cursor.beginEditBlock()
+            if cursor.hasSelection():
+                cursor.removeSelectedText()
+            # Only preserve whitespace to the left of the caret, including at column zero.
+            prefix = cursor.block().text()[:cursor.positionInBlock()]
+            indent = prefix[:len(prefix) - len(prefix.lstrip(" \t"))]
+            cursor.insertText("\n" + indent)
+            cursor.endEditBlock()
+            self.setTextCursor(cursor)
             return
-        
         super().keyPressEvent(event)
 
     def setPlaceholderText(self, text: str):
@@ -423,7 +424,7 @@ class IndentTextEdit(QPlainTextEdit):
         self._placeholder_label.setFont(self.font())
 
     def _update_placeholder_visibility(self):
-        show = bool(self._placeholder_text) and not self.toPlainText().strip()
+        show = bool(self._placeholder_text) and self.document().isEmpty()
         self._placeholder_label.setVisible(show)
         if show:
             QTimer.singleShot(0, self._position_placeholder)
@@ -444,6 +445,7 @@ class IndentTextEdit(QPlainTextEdit):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._update_placeholder_visibility()
         self._reset_scroll_if_empty()
 
     def focusInEvent(self, event):
@@ -456,7 +458,7 @@ class IndentTextEdit(QPlainTextEdit):
         self.highlight_current_line()
 
     def _reset_scroll_if_empty(self):
-        if self.toPlainText():
+        if not self.document().isEmpty():
             return
         cursor = self.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.Start)
@@ -465,12 +467,12 @@ class IndentTextEdit(QPlainTextEdit):
         self.verticalScrollBar().setValue(0)
 
     def _schedule_empty_scroll_reset(self):
-        if self.toPlainText():
+        if not self.document().isEmpty():
             return
         QTimer.singleShot(0, self._reset_scroll_if_empty)
 
     def _clamp_empty_scroll(self):
-        if self.toPlainText():
+        if not self.document().isEmpty():
             return
         h_scroll = self.horizontalScrollBar()
         v_scroll = self.verticalScrollBar()
@@ -483,382 +485,183 @@ class IndentTextEdit(QPlainTextEdit):
             v_scroll.setValue(0)
             v_scroll.blockSignals(False)
 
-    def _handle_indent_navigation(self, event: QKeyEvent) -> bool:
-        key = event.key()
-        modifiers = event.modifiers()
-        if modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier):
-            return False
-        step = self._indent_size
-        cursor = self.textCursor()
-        line_text = cursor.block().text()
-        pos = cursor.positionInBlock()
-        leading_spaces = 0
-        for char in line_text:
-            if char == ' ':
-                leading_spaces += 1
-            else:
-                break
-        if pos > leading_spaces:
-            return False
-        if key == Qt.Key.Key_Left:
-            if pos == 0:
-                return False
-            delta = step if pos % step == 0 else pos % step
-            new_pos = pos - delta
-            new_pos = max(0, new_pos)
-        elif key == Qt.Key.Key_Right:
-            if pos >= leading_spaces:
-                return False
-            delta = step if pos % step == 0 else (step - (pos % step))
-            new_pos = pos + delta
-            new_pos = min(leading_spaces, new_pos)
-        else:
-            return False
-        if new_pos == pos:
-            return False
-        move_mode = QTextCursor.MoveMode.KeepAnchor if modifiers & Qt.KeyboardModifier.ShiftModifier else QTextCursor.MoveMode.MoveAnchor
-        direction = QTextCursor.MoveOperation.Right if new_pos > pos else QTextCursor.MoveOperation.Left
-        cursor.movePosition(direction, move_mode, abs(new_pos - pos))
-        self.setTextCursor(cursor)
-        return True
+    @staticmethod
+    def _text_length(text):
+        """QTextCursor offsets count UTF-16 code units, unlike Python strings."""
+        return len(text.encode("utf-16-le")) // 2
 
-    def _handle_tab_indent(self) -> bool:
+    def _line_range(self):
         cursor = self.textCursor()
-        line_text = cursor.block().text()
-        pos = cursor.positionInBlock()
-        if line_text.strip():
-            return False
-        if pos > len(line_text):
-            return False
-        # Match indentation of previous line if this line is empty/whitespace.
-        prev_block = cursor.block().previous()
-        if not prev_block.isValid():
-            return False
-        prev_text = prev_block.text()
-        prev_indent = ""
-        for char in prev_text:
-            if char == ' ':
-                prev_indent += char
-            else:
-                break
-        current_indent = 0
-        for char in line_text:
-            if char == ' ':
-                current_indent += 1
-            else:
-                break
-        if pos > current_indent or len(prev_indent) <= current_indent:
-            return False
-        cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-        cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
-        cursor.removeSelectedText()
-        cursor.insertText(prev_indent)
-        cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-        cursor.movePosition(QTextCursor.MoveOperation.Right, QTextCursor.MoveMode.MoveAnchor, len(prev_indent))
-        self.setTextCursor(cursor)
-        return True
-    
-    def _delete_to_line_start(self):
-        """Delete content from cursor to start of line (preserves newline)."""
-        cursor = self.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock, QTextCursor.MoveMode.KeepAnchor)
-        cursor.removeSelectedText()
-        self.setTextCursor(cursor)
-    
-    def _delete_to_line_end(self):
-        """Delete content from cursor to end of line (preserves newline)."""
-        cursor = self.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
-        cursor.removeSelectedText()
-        self.setTextCursor(cursor)
-    
-    def _toggle_comment(self):
-        """Toggle YAML comment (# ) on selected lines or current line."""
-        cursor = self.textCursor()
-        
-        # Check if there's a selection spanning multiple lines
-        if cursor.hasSelection():
-            start = cursor.selectionStart()
-            end = cursor.selectionEnd()
-            
-            # Get the block (line) numbers
-            cursor.setPosition(start)
-            start_block = cursor.blockNumber()
-            cursor.setPosition(end)
-            end_block = cursor.blockNumber()
-            
-            # If selection ends at start of a line, don't include that line
-            if cursor.positionInBlock() == 0 and end_block > start_block:
-                end_block -= 1
-            
-            # Process multiple lines
-            if end_block > start_block:
-                self._toggle_comment_lines(start_block, end_block)
-                return
-        
-        # Single line toggle
-        cursor = self.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-        cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
-        line_text = cursor.selectedText()
-        
-        new_text = self._toggle_line_comment(line_text)
-        cursor.insertText(new_text)
-        self.setTextCursor(cursor)
-    
-    def _toggle_line_comment(self, line_text: str) -> str:
-        """Toggle comment on a single line of text."""
-        stripped = line_text.lstrip()
-        leading_whitespace = line_text[:len(line_text) - len(stripped)]
-        
-        if stripped.startswith('# '):
-            # Uncomment: remove '# '
-            return leading_whitespace + stripped[2:]
-        elif stripped.startswith('#'):
-            # Uncomment: remove '#'
-            return leading_whitespace + stripped[1:]
-        else:
-            # Comment: add '# '
-            return leading_whitespace + '# ' + stripped
-    
-    def _toggle_comment_lines(self, start_block: int, end_block: int):
-        """Toggle comments on multiple lines, preserving selection."""
-        cursor = self.textCursor()
-        
-        # Begin edit block for undo
+        first = self.document().findBlock(cursor.selectionStart())
+        last = self.document().findBlock(cursor.selectionEnd())
+        if cursor.hasSelection() and last.position() == cursor.selectionEnd() and last != first:
+            last = last.previous()
+        return first, last
+
+    def _edit_prefixes(self, edits):
+        """Apply small line edits in one undo step, preserving selection direction."""
+        if self.isReadOnly() or not edits:
+            return
+        original = self.textCursor()
+        anchor, position = original.anchor(), original.position()
+        cursor = QTextCursor(self.document())
         cursor.beginEditBlock()
-        
-        # Collect all lines first to determine if we should comment or uncomment
-        lines = []
-        cursor.setPosition(0)
-        for _ in range(start_block):
-            cursor.movePosition(QTextCursor.MoveOperation.NextBlock)
-        
-        for i in range(start_block, end_block + 1):
-            cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-            cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
-            lines.append(cursor.selectedText())
-            if i < end_block:
-                cursor.movePosition(QTextCursor.MoveOperation.NextBlock)
-        
-        # Check if majority of non-empty lines are commented
-        non_empty_lines = [l for l in lines if l.strip()]
-        if non_empty_lines:
-            commented_count = sum(1 for l in non_empty_lines if l.lstrip().startswith('#'))
-            should_uncomment = commented_count > len(non_empty_lines) / 2
-        else:
-            should_uncomment = False
-        
-        # Go back to start and apply changes
-        cursor.setPosition(0)
-        for _ in range(start_block):
-            cursor.movePosition(QTextCursor.MoveOperation.NextBlock)
-        
-        # Remember start position for reselection
-        cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-        selection_start = cursor.position()
-        
-        for i, line_text in enumerate(lines):
-            cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-            cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
-            
-            if should_uncomment:
-                new_text = self._uncomment_line(line_text)
-            else:
-                new_text = self._comment_line(line_text)
-            
-            cursor.insertText(new_text)
-            
-            if i < len(lines) - 1:
-                cursor.movePosition(QTextCursor.MoveOperation.NextBlock)
-        
-        # Get end position for reselection
-        cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
-        selection_end = cursor.position()
-        
+        for start, removed, added in sorted(edits, reverse=True):
+            cursor.setPosition(start)
+            cursor.setPosition(start + removed, QTextCursor.MoveMode.KeepAnchor)
+            cursor.insertText(added)
+            length = self._text_length(added)
+            def adjusted(value):
+                if value < start:
+                    return value
+                if value >= start + removed:
+                    return value + length - removed
+                return start + length
+            anchor, position = adjusted(anchor), adjusted(position)
         cursor.endEditBlock()
-        
-        # Restore selection
-        cursor.setPosition(selection_start)
-        cursor.setPosition(selection_end, QTextCursor.MoveMode.KeepAnchor)
+        cursor.setPosition(anchor)
+        cursor.setPosition(position, QTextCursor.MoveMode.KeepAnchor)
         self.setTextCursor(cursor)
 
-    def _selected_block_range(self) -> tuple[int, int] | None:
+    def _indent_line(self):
+        first, last = self._line_range()
+        edits = []
+        block = first
+        while block.isValid() and block.blockNumber() <= last.blockNumber():
+            edits.append((block.position(), 0, " " * self._indent_size))
+            block = block.next()
+        self._edit_prefixes(edits)
+
+    def _unindent_line(self):
+        first, last = self._line_range()
+        edits = []
+        block = first
+        while block.isValid() and block.blockNumber() <= last.blockNumber():
+            text = block.text()
+            count = 1 if text.startswith("\t") else min(self._indent_size, len(text) - len(text.lstrip(" ")))
+            if count:
+                edits.append((block.position(), count, ""))
+            block = block.next()
+        self._edit_prefixes(edits)
+
+    def _toggle_comment(self):
+        prefix = self._comment_prefix
+        if not prefix:
+            return
+        first, last = self._line_range()
+        lines = []
+        block = first
+        while block.isValid() and block.blockNumber() <= last.blockNumber():
+            text = block.text()
+            if text.strip() or first == last:
+                indent = len(text) - len(text.lstrip(" \t"))
+                lines.append((block.position() + indent, text[indent:]))
+            block = block.next()
+        # A mixed selection is commented as a group; only an entirely commented group is uncommented.
+        uncomment = bool(lines) and all(text.startswith(prefix) for _, text in lines)
+        edits = []
+        for position, text in lines:
+            if uncomment:
+                count = len(prefix) + int(text[len(prefix):].startswith(" "))
+                edits.append((position, count, ""))
+            else:
+                edits.append((position, 0, prefix + " "))
+        self._edit_prefixes(edits)
+
+    def _delete_to_line_start(self):
         cursor = self.textCursor()
         if not cursor.hasSelection():
-            return None
-        start = cursor.selectionStart()
-        end = cursor.selectionEnd()
-        temp = QTextCursor(self.document())
-        temp.setPosition(start)
-        start_block = temp.blockNumber()
-        temp.setPosition(end)
-        end_block = temp.blockNumber()
-        if temp.positionInBlock() == 0 and end_block > start_block:
-            end_block -= 1
-        if end_block <= start_block:
-            return None
-        return start_block, end_block
-    
-    def _comment_line(self, line_text: str) -> str:
-        """Add comment to a line."""
-        stripped = line_text.lstrip()
-        leading_whitespace = line_text[:len(line_text) - len(stripped)]
-        if stripped.startswith('#'):
-            return line_text  # Already commented
-        return leading_whitespace + '# ' + stripped
-    
-    def _uncomment_line(self, line_text: str) -> str:
-        """Remove comment from a line."""
-        stripped = line_text.lstrip()
-        leading_whitespace = line_text[:len(line_text) - len(stripped)]
-        if stripped.startswith('# '):
-            return leading_whitespace + stripped[2:]
-        elif stripped.startswith('#'):
-            return leading_whitespace + stripped[1:]
-        return line_text  # Not commented
-    
-    def _indent_line(self):
-        """Add indentation spaces to the beginning of the current line."""
-        block_range = self._selected_block_range()
-        if block_range:
-            start_block, end_block = block_range
-            cursor = self.textCursor()
-            cursor.beginEditBlock()
-
-            cursor.setPosition(0)
-            for _ in range(start_block):
-                cursor.movePosition(QTextCursor.MoveOperation.NextBlock)
-            cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-            selection_start = cursor.position()
-
-            for i in range(start_block, end_block + 1):
-                cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-                cursor.insertText(" " * self._indent_size)
-                if i < end_block:
-                    cursor.movePosition(QTextCursor.MoveOperation.NextBlock)
-
-            cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
-            selection_end = cursor.position()
-            cursor.endEditBlock()
-
-            cursor.setPosition(selection_start)
-            cursor.setPosition(selection_end, QTextCursor.MoveMode.KeepAnchor)
-            self.setTextCursor(cursor)
-            return
-
-        cursor = self.textCursor()
-        line_text = cursor.block().text()
-        if not line_text.strip():
-            prev_block = cursor.block().previous()
-            if prev_block.isValid():
-                prev_text = prev_block.text()
-                prev_indent = ""
-                for char in prev_text:
-                    if char == ' ':
-                        prev_indent += char
-                    else:
-                        break
-                current_indent = 0
-                for char in line_text:
-                    if char == ' ':
-                        current_indent += 1
-                    else:
-                        break
-                if len(prev_indent) > current_indent:
-                    cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-                    cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
-                    cursor.removeSelectedText()
-                    cursor.insertText(prev_indent)
-                    cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-                    cursor.movePosition(QTextCursor.MoveOperation.Right, QTextCursor.MoveMode.MoveAnchor, len(prev_indent))
-                    self.setTextCursor(cursor)
-                    return
-        
-        # Save cursor position within line
-        pos_in_line = cursor.positionInBlock()
-        
-        # Move to start of line and insert spaces
-        cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-        cursor.insertText(" " * self._indent_size)
-        
-        # Restore cursor position (adjusted for added spaces)
-        cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-        cursor.movePosition(
-            QTextCursor.MoveOperation.Right,
-            QTextCursor.MoveMode.MoveAnchor,
-            pos_in_line + self._indent_size
-        )
-        self.setTextCursor(cursor)
-    
-    def _unindent_line(self):
-        """Remove up to one indentation level from the beginning of the current line."""
-        block_range = self._selected_block_range()
-        if block_range:
-            start_block, end_block = block_range
-            cursor = self.textCursor()
-            cursor.beginEditBlock()
-
-            cursor.setPosition(0)
-            for _ in range(start_block):
-                cursor.movePosition(QTextCursor.MoveOperation.NextBlock)
-            cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-            selection_start = cursor.position()
-
-            for i in range(start_block, end_block + 1):
-                cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-                cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
-                line_text = cursor.selectedText()
-                remove_count = 0
-                for char in line_text:
-                    if char == ' ' and remove_count < self._indent_size:
-                        remove_count += 1
-                    else:
-                        break
-                if remove_count > 0:
-                    cursor.insertText(line_text[remove_count:])
-                else:
-                    cursor.clearSelection()
-                if i < end_block:
-                    cursor.movePosition(QTextCursor.MoveOperation.NextBlock)
-
-            cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
-            selection_end = cursor.position()
-            cursor.endEditBlock()
-
-            cursor.setPosition(selection_start)
-            cursor.setPosition(selection_end, QTextCursor.MoveMode.KeepAnchor)
-            self.setTextCursor(cursor)
-            return
-
-        cursor = self.textCursor()
-        
-        # Save cursor position within line
-        pos_in_line = cursor.positionInBlock()
-        
-        # Get line text
-        cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-        cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
-        line_text = cursor.selectedText()
-        
-        # Count leading spaces to remove (up to indent size)
-        remove_count = 0
-        for char in line_text:
-            if char == ' ' and remove_count < self._indent_size:
-                remove_count += 1
+            if cursor.positionInBlock() == 0:
+                cursor.deletePreviousChar()
             else:
-                break
-        
-        if remove_count > 0:
-            # Remove the whitespace
-            new_text = line_text[remove_count:]
-            cursor.insertText(new_text)
-            
-            # Restore cursor position (adjusted for removed whitespace)
+                cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock, QTextCursor.MoveMode.KeepAnchor)
+        cursor.removeSelectedText()
+        self.setTextCursor(cursor)
+
+    def _delete_to_line_end(self):
+        cursor = self.textCursor()
+        if not cursor.hasSelection():
+            if cursor.atBlockEnd():
+                cursor.deleteChar()
+            else:
+                cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
+        cursor.removeSelectedText()
+        self.setTextCursor(cursor)
+
+    def _select_line(self):
+        cursor = self.textCursor()
+        if not cursor.hasSelection():
             cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-            new_pos = max(0, pos_in_line - remove_count)
-            cursor.movePosition(QTextCursor.MoveOperation.Right, QTextCursor.MoveMode.MoveAnchor, new_pos)
-            self.setTextCursor(cursor)
+        if not cursor.movePosition(QTextCursor.MoveOperation.NextBlock, QTextCursor.MoveMode.KeepAnchor):
+            cursor.movePosition(QTextCursor.MoveOperation.End, QTextCursor.MoveMode.KeepAnchor)
+        self.setTextCursor(cursor)
+
+    def _insert_line(self, above=False):
+        cursor = self.textCursor()
+        cursor.clearSelection()
+        text = cursor.block().text()
+        indent = text[:len(text) - len(text.lstrip(" \t"))]
+        cursor.beginEditBlock()
+        if above:
+            cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
+            position = cursor.position()
+            cursor.insertText(indent + "\n")
+            cursor.setPosition(position + self._text_length(indent))
+        else:
+            cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+            cursor.insertText("\n" + indent)
+        cursor.endEditBlock()
+        self.setTextCursor(cursor)
+
+    def _delete_lines(self):
+        first, last = self._line_range()
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(first.position())
+        if last.next().isValid():
+            cursor.setPosition(last.next().position(), QTextCursor.MoveMode.KeepAnchor)
+        else:
+            cursor.setPosition(last.position() + last.length() - 1, QTextCursor.MoveMode.KeepAnchor)
+            if first.position():
+                cursor.setPosition(first.position() - 1)
+                cursor.setPosition(self.document().characterCount() - 1, QTextCursor.MoveMode.KeepAnchor)
+        cursor.removeSelectedText()
+        self.setTextCursor(cursor)
+
+    def _move_lines(self, direction, duplicate=False):
+        original = self.textCursor()
+        first, last = self._line_range()
+        start = first.position()
+        end = last.position() + last.length() - 1
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        selected = cursor.selectedText().replace("\u2029", "\n")
+        if duplicate:
+            replacement = selected + "\n" + selected
+            new_start = start + (self._text_length(selected) + 1 if direction > 0 else 0)
+        else:
+            neighbor = first.previous() if direction < 0 else last.next()
+            if not neighbor.isValid():
+                return
+            if direction < 0:
+                cursor.setPosition(neighbor.position())
+                cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+                replacement = selected + "\n" + neighbor.text()
+                new_start = neighbor.position()
+            else:
+                cursor.setPosition(start)
+                cursor.setPosition(neighbor.position() + neighbor.length() - 1, QTextCursor.MoveMode.KeepAnchor)
+                replacement = neighbor.text() + "\n" + selected
+                new_start = start + neighbor.length()
+        # A selection ending at the following line's start must stay within the moved lines.
+        anchor = min(original.anchor(), end) - start
+        position = min(original.position(), end) - start
+        cursor.beginEditBlock()
+        cursor.insertText(replacement)
+        cursor.endEditBlock()
+        cursor.setPosition(new_start + anchor)
+        cursor.setPosition(new_start + position, QTextCursor.MoveMode.KeepAnchor)
+        self.setTextCursor(cursor)
 
 
 class ClickableFrame(QFrame):

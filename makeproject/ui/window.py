@@ -7,6 +7,7 @@ import sys
 import re
 import shutil
 import base64
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -19,19 +20,21 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
     QFrame, QLabel, QPushButton, QFileDialog, QMessageBox, QStackedWidget,
-    QProgressBar, QDialog
+    QProgressBar, QDialog, QLineEdit, QPlainTextEdit, QTextEdit
 )
 
 from ..styles import load_qss, get_code_font
-from ..constants import Timing, CacheLimits
+from ..constants import Timing
 from ..highlighter import YAMLHighlighter
 from ..template_engine import (
     parse_yaml, build_token_context, build_file_tree,
-    generate_project, DEFAULT_YAML, YAMLParseError,
-    substitute_tokens, collect_template_references,
-    parse_template_metadata, parse_template_metadata_with_error,
+    DEFAULT_YAML, YAMLParseError,
+    substitute_tokens, parse_template_metadata_with_error,
 )
 from .. import library
+from ..preview import PreviewController, PreviewRequest
+from ..generation import GenerationJob
+from ..completion_catalog import CompletionCatalog
 from ..updater import (
     UpdateChecker,
     UpdateDownloader,
@@ -73,12 +76,16 @@ class MakeProjectWindow(QMainWindow):
         self._dark_mode = library.get_preference("dark_mode", True)
         self._is_maximized = False
         self._last_valid_tree = None
+        self._preview_revision = 0
+        self._closing = False
+        self._generation_job = None
+        self._preview_controller = PreviewController(self)
+        self._preview_controller.completed.connect(self._apply_preview_result)
+        self._close_retry_timer = QTimer(self)
+        self._close_retry_timer.setSingleShot(True)
+        self._close_retry_timer.timeout.connect(self.close)
 
-        # YAML parsing cache - reduces re-parsing overhead during preview updates
-        self._yaml_parse_cache = {}  # hash -> (data, error)
-        self._yaml_parse_cache_max_size = CacheLimits.YAML_PARSE_CACHE
-
-        self._preview_timer = QTimer()
+        self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
         self._preview_timer.timeout.connect(self._update_preview)
         self._animate_fields_next = False
@@ -90,13 +97,7 @@ class MakeProjectWindow(QMainWindow):
         self._update_dialog = None
         self._force_quit = False
         self._project_template_drafts = {}
-        self._yaml_history_last = ""
-        self._yaml_history_pending = False
-        self._yaml_history_timer = QTimer()
-        self._yaml_history_timer.setSingleShot(True)
-        self._yaml_history_timer.setInterval(Timing.HISTORY_COMMIT_MS)
-        self._yaml_history_timer.timeout.connect(self._commit_yaml_history_entry)
-
+        self._completion_catalog = CompletionCatalog()
         self._setup_window()
         self._setup_menu()
         self._setup_ui()
@@ -104,7 +105,6 @@ class MakeProjectWindow(QMainWindow):
         self._restore_window_geometry()
         self._setup_signals()
         self._apply_theme()
-        self._reset_yaml_history()
 
         self.title_bar.dark_mode_toggle.blockSignals(True)
         self.title_bar.dark_mode_toggle._checked = self._dark_mode
@@ -113,7 +113,8 @@ class MakeProjectWindow(QMainWindow):
         self.title_bar.dark_mode_toggle.blockSignals(False)
 
         QTimer.singleShot(Timing.RESTORE_DELAY_MS, self._restore_last_template)
-        QTimer.singleShot(Timing.UPDATE_CHECK_DELAY_MS, self._check_for_updates)
+        if get_app_path() is not None:
+            QTimer.singleShot(Timing.UPDATE_CHECK_DELAY_MS, self._check_for_updates)
 
     def _setup_window(self):
         """Configure frameless window with translucent background."""
@@ -187,11 +188,20 @@ class MakeProjectWindow(QMainWindow):
 
         edit_menu.addSeparator()
 
-        find_action = QAction("Find Template...", self)
+        find_action = QAction("Find...", self)
         find_action.setShortcut(QKeySequence.StandardKey.Find)
         find_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
-        find_action.triggered.connect(self._focus_template_search)
+        find_action.triggered.connect(self._find_in_context)
         edit_menu.addAction(find_action)
+
+        find_template_action = QAction("Find Template...", self)
+        find_template_action.setShortcut(QKeySequence("Ctrl+P"))
+        find_template_action.triggered.connect(self._focus_template_search)
+        edit_menu.addAction(find_template_action)
+        suggestions_action = QAction("Show Suggestions", self)
+        suggestions_action.triggered.connect(self._show_editor_suggestions)
+        edit_menu.addAction(suggestions_action)
+        edit_menu.aboutToShow.connect(self._update_edit_actions)
 
         help_menu = menubar.addMenu("Help")
 
@@ -230,7 +240,9 @@ class MakeProjectWindow(QMainWindow):
 
         # Generate project shortcut (Cmd+Enter on macOS, Ctrl+Enter elsewhere)
         generate_action = QAction("Generate Project", self)
-        generate_action.setShortcut(QKeySequence("Ctrl+Return"))
+        generate_action.setShortcuts([
+            QKeySequence("Ctrl+Return"), QKeySequence("Ctrl+Alt+Return")
+        ])
         generate_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
         generate_action.triggered.connect(self._generate_project)
         self.addAction(generate_action)
@@ -339,12 +351,23 @@ class MakeProjectWindow(QMainWindow):
         self.progress_bar.setVisible(False)
         generate_layout.addWidget(self.progress_bar)
 
-        generate_layout.addStretch()
+        self.status_label = QLabel()
+        self.status_label.setWordWrap(True)
+        self.status_label.setProperty("class", "muted")
+        generate_layout.addWidget(self.status_label, 1)
+        self._status_timer = QTimer(self)
+        self._status_timer.setSingleShot(True)
+        self._status_timer.timeout.connect(self._clear_status)
 
         self.generate_btn = QPushButton("Generate Project")
         self.generate_btn.setObjectName("primaryButton")
         self.generate_btn.setMinimumWidth(150)
+        self.generate_btn.setToolTip("Generate project (⌘⌥Enter)")
         self.generate_btn.clicked.connect(self._generate_project)
+        self.cancel_generation_btn = QPushButton("Cancel")
+        self.cancel_generation_btn.clicked.connect(self._cancel_generation)
+        self.cancel_generation_btn.hide()
+        generate_layout.addWidget(self.cancel_generation_btn)
         generate_layout.addWidget(self.generate_btn)
 
         right_layout.addWidget(generate_bar)
@@ -426,6 +449,10 @@ class MakeProjectWindow(QMainWindow):
 
     def _setup_signals(self):
         """Connect signals between components."""
+        self.yaml_editor.set_completion_provider(self._completion_data, yaml_mode=True)
+        self.file_templates_panel.editor.set_completion_provider(self._completion_data)
+        self.custom_tokens_panel.editor.set_completion_provider(self._completion_data)
+        QApplication.instance().focusChanged.connect(self._update_edit_actions)
         self.title_bar.close_clicked.connect(self.close)
         self.title_bar.maximize_clicked.connect(self._toggle_maximize)
         self.title_bar.minimize_clicked.connect(self.showMinimized)
@@ -443,9 +470,12 @@ class MakeProjectWindow(QMainWindow):
             self._show_project_template_in_finder
         )
 
-        self.yaml_editor.textChanged.connect(self._queue_yaml_history_entry)
+        self.yaml_editor.textChanged.connect(self._update_edit_actions)
         self.yaml_editor.textChanged.connect(self._schedule_preview_update_from_yaml)
         self.yaml_editor.textChanged.connect(self._track_unsaved_changes)
+        for editor in self.findChildren(QPlainTextEdit):
+            editor.undoAvailable.connect(self._update_edit_actions)
+            editor.redoAvailable.connect(self._update_edit_actions)
 
         self.details_panel.values_changed.connect(self._schedule_preview_update_without_animation)
 
@@ -456,12 +486,27 @@ class MakeProjectWindow(QMainWindow):
             self._on_file_template_delete_requested
         )
         self.file_templates_panel.templates_changed.connect(self._schedule_preview_update_without_animation)
+        self.file_templates_panel.templates_changed.connect(self._completion_catalog.invalidate)
         self.file_templates_panel.generate_file_requested.connect(self._generate_file_from_template)
 
         self.custom_tokens_panel.tokens_changed.connect(self._schedule_preview_update_without_animation)
+        self.custom_tokens_panel.tokens_changed.connect(self._completion_catalog.invalidate)
         self.custom_tokens_panel.token_action.connect(self._on_custom_token_action)
 
         self.preview_panel.generate_item_requested.connect(self._generate_item)
+
+    def _completion_data(self, *, force=False):
+        data = self._completion_catalog.snapshot(force=force)
+        # These are names only: suggestions must not evaluate Python tokens or
+        # rebuild Details widgets while the user is editing a completion.
+        fields = self.details_panel.get_custom_field_values()
+        data["tokens"] = tuple(dict.fromkeys((*data["tokens"], *fields)))
+        return data
+
+    def _show_editor_suggestions(self):
+        widget = QApplication.focusWidget()
+        if isinstance(widget, CodeEditor):
+            widget.show_completions()
 
     def _apply_theme(self):
         """Apply the current theme stylesheet."""
@@ -551,54 +596,14 @@ class MakeProjectWindow(QMainWindow):
         ):
             self.custom_tokens_panel.save_current_token()
             return
-        self._save_project()
-
-    def _reset_yaml_history(self):
-        """Reset the YAML history tracking baseline."""
-        self._yaml_history_timer.stop()
-        self._yaml_history_pending = False
-        if hasattr(self, "yaml_editor"):
-            self._yaml_history_last = self.yaml_editor.toPlainText()
-
-    def _queue_yaml_history_entry(self):
-        """Debounce YAML edits into a single undoable action."""
-        if self._history_suspended:
-            return
-        self._yaml_history_pending = True
-        self._yaml_history_timer.start()
-
-    def _commit_yaml_history_entry(self):
-        """Commit a pending YAML edit into the history stack."""
-        if self._history_suspended or not self._yaml_history_pending:
-            return
-        new_text = self.yaml_editor.toPlainText()
-        if new_text == self._yaml_history_last:
-            self._yaml_history_pending = False
-            return
-        old_text = self._yaml_history_last
-        self._yaml_history_last = new_text
-        self._yaml_history_pending = False
-        self._push_history_action(HistoryAction(
-            undo=lambda text=old_text: self._apply_yaml_text(text),
-            redo=lambda text=new_text: self._apply_yaml_text(text),
-            label="Edit YAML"
-        ))
-
-    def _apply_yaml_text(self, text: str):
-        """Apply YAML without creating a history entry."""
-        was_suspended = self._history_suspended
-        self._history_suspended = True
-        was_suppressed = self._suppress_yaml_animation
-        self._suppress_yaml_animation = True
         try:
-            self.yaml_editor.setPlainText(text)
-        finally:
-            self._history_suspended = was_suspended
-            self._suppress_yaml_animation = was_suppressed
-        self._reset_yaml_history()
+            self._save_project()
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Save Failed", str(exc))
 
     def _set_yaml_text(self, text: str, *, block_signals: bool):
         """Set YAML text, optionally blocking change signals."""
+        self._preview_revision += 1
         was_suspended = self._history_suspended
         self._history_suspended = True
         was_suppressed = self._suppress_yaml_animation
@@ -612,7 +617,6 @@ class MakeProjectWindow(QMainWindow):
         finally:
             self._history_suspended = was_suspended
             self._suppress_yaml_animation = was_suppressed
-        self._reset_yaml_history()
 
     @staticmethod
     def _normalize_yaml_text(text: str) -> str:
@@ -629,16 +633,48 @@ class MakeProjectWindow(QMainWindow):
         self._history_index += 1
         self._update_edit_actions()
 
-    def _update_edit_actions(self):
+    @staticmethod
+    def _focused_text_widget():
+        widget = QApplication.focusWidget()
+        return widget if isinstance(widget, (QLineEdit, QPlainTextEdit, QTextEdit)) else None
+
+    def _find_in_context(self):
+        widget = QApplication.focusWidget()
+        while widget is not None:
+            if isinstance(widget, CodeEditor):
+                widget.show_find()
+                return
+            widget = widget.parentWidget()
+        self._focus_template_search()
+
+    def _update_edit_actions(self, *_args):
         """Enable or disable the Edit menu actions."""
+        widget = self._focused_text_widget()
+        if widget is not None:
+            if isinstance(widget, QLineEdit):
+                undo = widget.isUndoAvailable()
+                redo = widget.isRedoAvailable()
+            else:
+                undo = widget.document().isUndoAvailable()
+                redo = widget.document().isRedoAvailable()
+            undo = undo and not widget.isReadOnly()
+            redo = redo and not widget.isReadOnly()
+        else:
+            undo = self._history_index > 0
+            redo = self._history_index < len(self._history)
         if hasattr(self, "undo_action"):
-            self.undo_action.setEnabled(self._history_index > 0)
+            self.undo_action.setEnabled(undo)
         if hasattr(self, "redo_action"):
-            self.redo_action.setEnabled(self._history_index < len(self._history))
+            self.redo_action.setEnabled(redo)
 
     def _undo(self):
         """Undo the last action in history."""
-        self._commit_yaml_history_entry()
+        widget = self._focused_text_widget()
+        if widget is not None:
+            if not widget.isReadOnly():
+                widget.undo()
+            self._update_edit_actions()
+            return
         if self._history_index == 0:
             return
         self._history_suspended = True
@@ -648,12 +684,16 @@ class MakeProjectWindow(QMainWindow):
             self._history_index -= 1
         finally:
             self._history_suspended = False
-        self._update_dialog = None
         self._update_edit_actions()
 
     def _redo(self):
         """Redo the next action in history."""
-        self._commit_yaml_history_entry()
+        widget = self._focused_text_widget()
+        if widget is not None:
+            if not widget.isReadOnly():
+                widget.redo()
+            self._update_edit_actions()
+            return
         if self._history_index >= len(self._history):
             return
         self._history_suspended = True
@@ -663,11 +703,11 @@ class MakeProjectWindow(QMainWindow):
             self._history_index += 1
         finally:
             self._history_suspended = False
-        self._update_dialog = None
         self._update_edit_actions()
 
     def _on_project_template_renamed(self, old_name: str, new_name: str):
         """Update draft bookkeeping for a renamed project template."""
+        self._completion_catalog.invalidate()
         if old_name in self._project_template_drafts:
             self._project_template_drafts[new_name] = self._project_template_drafts.pop(old_name)
         last_template = library.get_preference("last_template")
@@ -677,6 +717,7 @@ class MakeProjectWindow(QMainWindow):
             self.preview_panel.set_project_name(new_name)
 
     def _on_project_template_delete_requested(self, name: str):
+        self._completion_catalog.invalidate()
         if self._history_suspended:
             return
         content = library.load_project_template(name)
@@ -688,7 +729,6 @@ class MakeProjectWindow(QMainWindow):
         yaml_content = self.yaml_editor.toPlainText()
         title = self.details_panel.get_title()
         custom_values = self.details_panel.get_custom_field_values()
-        self._commit_yaml_history_entry()
         self._push_history_action(HistoryAction(
             undo=lambda n=name, c=content, wc=was_current, y=yaml_content,
                 t=title, cv=custom_values:
@@ -711,7 +751,6 @@ class MakeProjectWindow(QMainWindow):
         if was_current:
             self.project_templates_panel.set_current_template(name, content)
             self.yaml_editor.setPlainText(yaml_content)
-            self._reset_yaml_history()
             self.details_panel.title_input.setText(title)
             self.details_panel.set_custom_field_values(custom_values)
             self._schedule_preview_update_without_animation()
@@ -738,7 +777,6 @@ class MakeProjectWindow(QMainWindow):
             return
         was_current = self.file_templates_panel.is_current_template(name)
         editor_content = self.file_templates_panel.editor.toPlainText()
-        self._commit_yaml_history_entry()
         self._push_history_action(HistoryAction(
             undo=lambda n=name, c=content, wc=was_current, e=editor_content:
                 self._undo_delete_file_template(n, c, wc, e),
@@ -771,7 +809,6 @@ class MakeProjectWindow(QMainWindow):
     def _on_custom_token_action(self, action: str, name: str, old_token: dict, new_token: dict):
         if self._history_suspended:
             return
-        self._commit_yaml_history_entry()
         if action == "add":
             self._push_history_action(HistoryAction(
                 undo=lambda n=name: self._apply_custom_token_delete(n),
@@ -825,6 +862,7 @@ class MakeProjectWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
 
     def _configure_template_locations(self):
+        self._completion_catalog.invalidate()
         project_path = library.get_project_templates_dir()
         file_path = library.get_file_templates_dir()
         custom_tokens_path = library.get_custom_tokens_path()
@@ -1187,14 +1225,29 @@ class MakeProjectWindow(QMainWindow):
         return False
 
     def closeEvent(self, event):
+        running_updates = [
+            worker for worker in (
+                getattr(self, "update_checker", None),
+                getattr(self, "update_downloader", None),
+            ) if worker is not None and worker.isRunning()
+        ]
+        if running_updates:
+            for worker in running_updates:
+                worker.requestInterruption()
+            self._show_status("Finishing update activity before closing…")
+            self._close_retry_timer.start(100)
+            event.ignore()
+            return
         if self._force_quit:
             self._save_splitter_states()
             self._save_window_geometry()
+            self._stop_background_preview()
             event.accept()
             return
         if not self._has_any_unsaved_changes():
             self._save_splitter_states()
             self._save_window_geometry()
+            self._stop_background_preview()
             event.accept()
             return
         dialog = UnsavedChangesDialog(self)
@@ -1202,22 +1255,40 @@ class MakeProjectWindow(QMainWindow):
             event.ignore()
             return
         if dialog.choice == UnsavedChangesDialog.Choice.SAVE:
-            self._save_all_changes()
+            try:
+                self._save_all_changes()
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, "Save Failed", str(exc))
+                event.ignore()
+                return
+            if self._has_any_unsaved_changes():
+                event.ignore()
+                return
         self._save_splitter_states()
         self._save_window_geometry()
+        self._stop_background_preview()
         event.accept()
 
+    def _stop_background_preview(self):
+        self._closing = True
+        self._preview_timer.stop()
+        self._preview_controller.stop()
+        if self._generation_job is not None:
+            self._generation_job.cancel()
+
     def _show_status(self, message: str, duration=3000):
-        """Show a status message (no-op, status bar removed)."""
-        pass
+        """Show nonmodal feedback for saves and generation."""
+        self.status_label.setText(message)
+        self._status_timer.start(duration)
 
     def _clear_status(self):
-        """Clear status message (no-op, status bar removed)."""
-        pass
+        """Clear transient feedback."""
+        self.status_label.clear()
 
     def _new_project(self):
         """Create a new project with default YAML content."""
-        self._set_yaml_text(DEFAULT_YAML, block_signals=False)
+        self._stash_current_project_template()
+        self.project_templates_panel._create_new_template()
         self.details_panel.title_input.clear()
         self.details_panel.clear_custom_field_values()
         self.preview_panel.set_project_name(self.project_templates_panel.get_template_name())
@@ -1264,9 +1335,14 @@ class MakeProjectWindow(QMainWindow):
 
         content = self.yaml_editor.toPlainText()
         original_name = name
-        library.save_project_template(name, content)
+        try:
+            library.save_project_template(name, content)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Save Failed", str(exc))
+            return
         self._project_template_drafts.pop(name, None)
         self.project_templates_panel.mark_saved(name, content)
+        self._completion_catalog.invalidate()
         self.preview_panel.set_project_name(name)
         self._show_status(f"Saved: {name}")
 
@@ -1291,13 +1367,13 @@ class MakeProjectWindow(QMainWindow):
 
     def _clear_project_view(self):
         """Clear all project-specific panels (no template selected)."""
+        self._last_valid_tree = None
         self._set_yaml_text("", block_signals=True)
         self.details_panel.title_input.clear()
         self.details_panel.set_custom_fields([], animate=False)
         self.details_panel.clear_custom_field_values()
-        self.preview_panel.tree.clear()
-        self.preview_panel.content_view.clear()
-        self.preview_panel.status_label.setText("")
+        self._preview_timer.stop()
+        self.preview_panel.update_tree(None)
         self.preview_panel.set_project_name(None)
         library.set_preference("last_template", None)
 
@@ -1346,6 +1422,7 @@ class MakeProjectWindow(QMainWindow):
         content = library.load_project_template(name)
         if content is None:
             return
+        self._last_valid_tree = None
         normalized_content = self._normalize_yaml_text(content)
         draft = self._project_template_drafts.get(name)
         editor_content = draft if draft is not None else normalized_content
@@ -1367,11 +1444,8 @@ class MakeProjectWindow(QMainWindow):
         current_block = cursor.block()
         line_text = current_block.text()
         base_indent = self._find_template_insert_indent(current_block, line_text)
-        child_indent = f"{base_indent}  "
-        snippet = (
-            f"{base_indent}- file: {template_name}\n"
-            f"{child_indent}template: {template_name}"
-        )
+        # JSON strings are valid YAML scalars, including names with ':' or '#'.
+        snippet = f"{base_indent}- file_template: {json.dumps(template_name, ensure_ascii=False)}"
 
         cursor.beginEditBlock()
         if not line_text.strip():
@@ -1415,9 +1489,8 @@ class MakeProjectWindow(QMainWindow):
 
     def _schedule_preview_update(self):
         """Schedule a debounced preview refresh."""
-        if self._preview_timer.isActive():
-            self._preview_timer.stop()
-        self._preview_timer.start(250)
+        self._preview_revision += 1
+        self._preview_timer.start(Timing.PREVIEW_DEBOUNCE_MS)
 
     def _extract_error_line(self, message: str) -> int | None:
         match = re.search(r'line\s+(\d+)', message, re.IGNORECASE)
@@ -1432,7 +1505,7 @@ class MakeProjectWindow(QMainWindow):
         if not token_name:
             return None
         token_re = re.compile(
-            r'\{[mM][pP]\s*:\s*[^}]*\b' + re.escape(token_name) + r'\b',
+            r'\{\s*[mM][pP]\s*:\s*[^}]*\b' + re.escape(token_name) + r'\b',
             re.IGNORECASE,
         )
         alt_re = re.compile(
@@ -1495,207 +1568,156 @@ class MakeProjectWindow(QMainWindow):
         message = self._ensure_line_in_message(message, line)
         return message, line
 
-    def _collect_missing_template_warnings(
-        self,
-        yaml_text: str,
-        context,
-    ) -> list[tuple[str, int | None]]:
-        references = collect_template_references(yaml_text)
-        if not references:
-            return []
-        project_templates = set(library.list_project_templates())
-        file_templates = set(library.list_file_template_names())
-        warnings: list[tuple[str, int | None]] = []
-        for ref in references:
-            raw_value = (ref.raw_value or "").strip()
-            if not raw_value:
-                continue
-            if ref.key == "project_template":
-                try:
-                    template_name = substitute_tokens(raw_value, context).strip()
-                except YAMLParseError:
-                    continue
-                if not template_name:
-                    continue
-                if template_name not in project_templates:
-                    message = self._ensure_line_in_message(
-                        f'Missing project template "{template_name}"',
-                        ref.line,
-                    )
-                    warnings.append((message, ref.line))
-            elif ref.key in ("file_template", "template"):
-                if ref.key == "file_template":
-                    try:
-                        template_name = substitute_tokens(raw_value, context).strip()
-                    except YAMLParseError:
-                        continue
-                else:
-                    template_name = raw_value.strip()
-                if not template_name:
-                    continue
-                # Check if it exists as a file template
-                if template_name not in file_templates:
-                    # If not, check if it's a folder template (for folder: + template: syntax)
-                    file_template_folders = library.list_file_template_folders()
-                    if template_name not in file_template_folders:
-                        message = self._ensure_line_in_message(
-                            f'Missing file template or folder "{template_name}"',
-                            ref.line,
-                        )
-                        warnings.append((message, ref.line))
-        return warnings
-
-    def _get_yaml_hash(self, text: str) -> str:
-        """Generate a fast hash for YAML content for cache keying."""
-        import hashlib
-        return hashlib.md5(text.encode('utf-8')).hexdigest()
-
     def _update_preview(self):
-        """Refresh the preview panel based on YAML and details."""
-        yaml_text = self.yaml_editor.toPlainText()
-        title = self.details_panel.get_title()
-        metadata, meta_error, meta_line = parse_template_metadata_with_error(yaml_text)
-        if meta_error:
-            self.yaml_editor.set_error_line(meta_line)
-            self.yaml_editor.set_warning_line(None)
-            self.preview_panel.update_tree(self._last_valid_tree, meta_error)
+        """Snapshot the inputs, then render without blocking text input."""
+        if self._closing:
             return
+        yaml_text = self.yaml_editor.toPlainText()
+        self._preview_revision += 1
+        metadata, error, line = parse_template_metadata_with_error(yaml_text)
         animate_fields = self._animate_fields_next
         self._animate_fields_next = False
-        self.details_panel.set_custom_fields(
-            metadata.fields if metadata else [],
-            animate=animate_fields,
-        )
-        extra_tokens = self.details_panel.get_custom_field_values(apply_defaults=True)
-
-        # Check YAML parse cache
-        yaml_hash = self._get_yaml_hash(yaml_text)
-        if yaml_hash in self._yaml_parse_cache:
-            # Cache hit - use cached parse result
-            data, error = self._yaml_parse_cache[yaml_hash]
-        else:
-            # Cache miss - parse and cache result
-            data, error = parse_yaml(yaml_text)
-
-            # Add to cache with LRU eviction
-            if len(self._yaml_parse_cache) >= self._yaml_parse_cache_max_size:
-                # Remove oldest entry (first inserted)
-                oldest_hash = next(iter(self._yaml_parse_cache))
-                del self._yaml_parse_cache[oldest_hash]
-
-            self._yaml_parse_cache[yaml_hash] = (data, error)
-
         if error:
-            self.yaml_editor.set_error_line(self._extract_error_line(error))
+            self.yaml_editor.set_error_line(line)
             self.yaml_editor.set_warning_line(None)
             self.preview_panel.update_tree(self._last_valid_tree, error)
             return
-
-        context = build_token_context(
-            data,
-            title,
-            "",
-            extra_tokens,
-            resolve_extra_tokens=True,
+        self.details_panel.set_custom_fields(
+            metadata.fields if metadata else [], animate=animate_fields,
         )
-        warnings = self._collect_missing_template_warnings(yaml_text, context)
-        warning_message, warning_line = (warnings[0] if warnings else (None, None))
-        try:
-            tree = build_file_tree(data, context, allow_missing_templates=True)
-        except Exception as exc:
-            message, line = self._describe_yaml_error(exc, yaml_text)
+        self._preview_controller.submit(PreviewRequest(
+            self._preview_revision,
+            yaml_text,
+            self.details_panel.get_title(),
+            dict(self.details_panel.get_custom_field_values(apply_defaults=True)),
+        ))
+
+    def _apply_preview_result(self, result):
+        """Ignore results made obsolete by another edit, including debounce time."""
+        if self._closing or result.request.revision != self._preview_revision:
+            return
+        if result.error is not None:
+            message, line = self._describe_yaml_error(result.error, result.request.yaml_text)
             self.yaml_editor.set_error_line(line)
             self.yaml_editor.set_warning_line(None)
             self.preview_panel.update_tree(self._last_valid_tree, message)
             return
         self.yaml_editor.set_error_line(None)
-        if warning_message:
-            self.yaml_editor.set_warning_line(warning_line)
-        else:
-            self.yaml_editor.set_warning_line(None)
-        if tree:
-            self._last_valid_tree = tree
-        if warning_message:
-            self.preview_panel.update_tree(tree, warning_message, status_kind="warning")
-        else:
-            self.preview_panel.update_tree(tree)
+        self.yaml_editor.set_warning_line(result.warning_line)
+        self._last_valid_tree = result.tree
+        self.preview_panel.update_tree(
+            result.tree, result.warning,
+            status_kind="warning" if result.warning else "error",
+        )
 
     def _generate_project(self):
-        """Generate the project on disk using the current YAML."""
-        yaml_text = self.yaml_editor.toPlainText()
-        data, error = parse_yaml(yaml_text)
-        if error:
-            self.yaml_editor.set_error_line(self._extract_error_line(error))
-            QMessageBox.warning(self, "Invalid YAML", error)
+        """Generate from an immutable snapshot of the current editor and fields."""
+        if self._generation_job is not None:
             return
+        yaml_text = self.yaml_editor.toPlainText()
         if not self.details_panel.get_title().strip():
             dialog = EmptyTitleDialog(self)
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
-
         output_dir = QFileDialog.getExistingDirectory(
-            self,
-            "Select Output Directory",
-            str(library.get_project_generation_dir())
+            self, "Select Output Directory", str(library.get_project_generation_dir()),
         )
-        if not output_dir:
-            return
-        output_path = Path(output_dir)
+        if output_dir:
+            self._generate_from_yaml(yaml_text, Path(output_dir))
 
-        context = build_token_context(
-            data,
-            self.details_panel.get_title(),
-            "",
-            self.details_panel.get_custom_field_values(apply_defaults=True),
-            resolve_extra_tokens=True,
-        )
-        try:
+    def _generation_context_builder(self, data):
+        title = self.details_panel.get_title()
+        values = dict(self.details_panel.get_custom_field_values(apply_defaults=True))
+
+        def build():
+            context = build_token_context(data, title, "", values, resolve_extra_tokens=True)
+            return build_file_tree(data, context)
+        return build
+
+    def _generate_from_yaml(self, yaml_text, output_path, item_path=None):
+        title = self.details_panel.get_title()
+        values = dict(self.details_panel.get_custom_field_values(apply_defaults=True))
+
+        def build():
+            data, error = parse_yaml(yaml_text)
+            if error:
+                raise YAMLParseError(error)
+            context = build_token_context(data, title, "", values, resolve_extra_tokens=True)
             tree = build_file_tree(data, context)
-        except Exception as exc:
-            message, line = self._describe_yaml_error(exc, yaml_text)
-            self.yaml_editor.set_error_line(line)
-            QMessageBox.warning(self, "Invalid Template", message)
+            if item_path and tree is not None:
+                from dataclasses import replace
+                target = self._find_node_by_path(tree, item_path)
+                if target is None:
+                    raise ValueError(f"Could not find '{item_path}' in the project.")
+                tree = replace(tree, children=[target])
+            return tree
+
+        self._start_generation(build, output_path, yaml_text=yaml_text)
+
+    def _generate_tree(self, tree, output_path: Path, success_message=None):
+        """Generate a prebuilt tree using the shared asynchronous writer."""
+        self._start_generation(lambda: tree, output_path, success_message=success_message)
+
+    def _generate_from_data(self, data, output_path: Path):
+        self._start_generation(self._generation_context_builder(data), output_path)
+
+    def _start_generation(self, builder, output_path, *, success_message=None,
+                          yaml_text="", overwrite_confirmed=False):
+        if self._generation_job is not None or self._closing:
             return
-        if not tree:
-            QMessageBox.warning(self, "No Files", "No files defined in the YAML.")
-            return
-
-        def on_progress(current, total):
-            if total > 0:
-                self.progress_bar.setValue(int((current / total) * 100))
-
-        apply_to_all_choice = None
-
-        def on_conflict(path: Path, output_root: Path, is_folder: bool):
-            nonlocal apply_to_all_choice
-            if apply_to_all_choice:
-                return apply_to_all_choice
-            decision = self._prompt_file_conflict(path, output_root, is_folder)
-            if decision.endswith("_all"):
-                apply_to_all_choice = decision.replace("_all", "")
-                return apply_to_all_choice
-            return decision
-
-        self.progress_bar.setVisible(True)
+        job = GenerationJob(builder, output_path, overwrite_confirmed=overwrite_confirmed, parent=self)
+        self._generation_job = job
+        self._generation_success_message = success_message
+        self._generation_yaml = yaml_text
+        job.progress.connect(self.progress_bar.setValue)
+        job.conflict_requested.connect(self._resolve_generation_conflict)
+        job.completed.connect(self._generation_finished)
         self.progress_bar.setValue(0)
+        self.progress_bar.show()
+        self.generate_btn.setEnabled(False)
+        self.cancel_generation_btn.show()
+        self._show_status("Generating…", duration=60000)
+        job.start()
 
-        success, message = generate_project(tree, output_path, on_progress, on_conflict)
+    def _cancel_generation(self):
+        if self._generation_job is not None:
+            self._generation_job.cancel()
+            self._show_status("Cancelling…", duration=60000)
 
-        if success:
-            self.progress_bar.setValue(100)
-            QTimer.singleShot(500, lambda: self.progress_bar.setVisible(False))
-            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(output_path))):
-                if sys.platform == "darwin":
-                    os.system(f'open "{output_path}"')
+    def _resolve_generation_conflict(self, request):
+        try:
+            if not self._closing and self._generation_job is not None:
+                request.decision = self._prompt_file_conflict(
+                    request.path, request.output_root, request.is_folder,
+                )
+        finally:
+            request.ready.set()
+
+    def _generation_finished(self, result):
+        job = self._generation_job
+        self._generation_job = None
+        if self._closing:
+            return
+        self.progress_bar.hide()
+        self.cancel_generation_btn.hide()
+        self.generate_btn.setEnabled(True)
+        if result.success:
+            self._show_status(self._generation_success_message or result.message)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(job.output_path)))
+        elif result.message == "Generation cancelled.":
+            self._show_status(result.message)
         else:
-            self.progress_bar.setVisible(False)
+            message = result.message
+            if result.error is not None and self._generation_yaml:
+                message, line = self._describe_yaml_error(result.error, self._generation_yaml)
+                if self.yaml_editor.toPlainText() == self._generation_yaml:
+                    self.yaml_editor.set_error_line(line)
+            self._clear_status()
+            QMessageBox.warning(self, "Generation Error", message)
+        job.deleteLater()
 
-        if success:
-            self._show_status(message)
-        elif message != "Generation cancelled.":
-            QMessageBox.warning(self, "Error", message)
-
-    def _find_node_by_path(self, root, target_path: str):
+    @staticmethod
+    def _find_node_by_path(root, target_path: str):
         """Find a FileNode by its path within the tree."""
         parts = target_path.split("/")
 
@@ -1716,140 +1738,46 @@ class MakeProjectWindow(QMainWindow):
         return find_in_children(root, parts)
 
     def _generate_item(self, item_path: str):
-        """Generate a specific file or folder from the preview."""
+        """Generate a preview item from the current input snapshot."""
+        if self._generation_job is not None:
+            return
         yaml_text = self.yaml_editor.toPlainText()
-        data, error = parse_yaml(yaml_text)
-        if error:
-            self.yaml_editor.set_error_line(self._extract_error_line(error))
-            QMessageBox.warning(self, "Invalid YAML", error)
-            return
-
-        context = build_token_context(
-            data,
-            self.details_panel.get_title(),
-            "",
-            self.details_panel.get_custom_field_values(apply_defaults=True),
-            resolve_extra_tokens=True,
-        )
-        try:
-            tree = build_file_tree(data, context)
-        except Exception as exc:
-            message, line = self._describe_yaml_error(exc, yaml_text)
-            self.yaml_editor.set_error_line(line)
-            QMessageBox.warning(self, "Invalid Template", message)
-            return
-
-        if not tree:
-            QMessageBox.warning(self, "No Files", "No files defined in the YAML.")
-            return
-
-        # Find the specific node to generate
-        target_node = self._find_node_by_path(tree, item_path)
-        if not target_node:
-            QMessageBox.warning(
-                self, "Item Not Found", f"Could not find '{item_path}' in the project."
-            )
-            return
-
         output_dir = QFileDialog.getExistingDirectory(
-            self,
-            "Select Output Directory",
-            str(library.get_project_generation_dir())
+            self, "Select Output Directory", str(library.get_project_generation_dir()),
         )
-        if not output_dir:
+        if output_dir:
+            self._generate_from_yaml(yaml_text, Path(output_dir), item_path)
+
+    def _generate_file_from_template(self, template_name: str, content: str | bytes):
+        """Render text or copy binary templates using the actual output filename."""
+        from ..template_engine import FileNode, _with_file_context
+
+        if self._generation_job is not None:
             return
-        output_path = Path(output_dir)
-
-        # Create a wrapper node with the target as its only child
-        # This allows generate_project to work with a single item
-        from dataclasses import replace
-        wrapper = replace(tree, children=[target_node])
-
-        def on_progress(current, total):
-            if total > 0:
-                self.progress_bar.setValue(int((current / total) * 100))
-
-        apply_to_all_choice = None
-
-        def on_conflict(path: Path, output_root: Path, is_folder: bool):
-            nonlocal apply_to_all_choice
-            if apply_to_all_choice:
-                return apply_to_all_choice
-            decision = self._prompt_file_conflict(path, output_root, is_folder)
-            if decision.endswith("_all"):
-                apply_to_all_choice = decision.replace("_all", "")
-                return apply_to_all_choice
-            return decision
-
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setValue(0)
-
-        success, message = generate_project(wrapper, output_path, on_progress, on_conflict)
-
-        if success:
-            self.progress_bar.setValue(100)
-            QTimer.singleShot(500, lambda: self.progress_bar.setVisible(False))
-            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(output_path))):
-                if sys.platform == "darwin":
-                    os.system(f'open "{output_path}"')
-        else:
-            self.progress_bar.setVisible(False)
-
-        if success:
-            item_name = item_path.split("/")[-1]
-            self._show_status(f"Generated: {item_name}")
-        elif message != "Generation cancelled.":
-            QMessageBox.warning(self, "Error", message)
-
-    def _generate_file_from_template(self, template_name: str, content: str):
-        """Generate a file from a file template using current project details."""
-        from makeproject.template_engine import build_token_context, substitute_tokens
-        from PyQt6.QtWidgets import QFileDialog
-
-        # Build token context from current project details
-        context = build_token_context(
-            None,  # No YAML data for file templates
-            self.details_panel.get_title(),
-            "",
-            self.details_panel.get_custom_field_values(apply_defaults=True),
-            resolve_extra_tokens=True,
-        )
-
-        # Add filename token (defaults to template's filename)
-        filename = Path(template_name).name
-        context['filename'] = filename
-        context['filename'.lower()] = filename  # Case-insensitive alias
-
-        # Substitute tokens in the template
-        try:
-            generated_content = substitute_tokens(content, context)
-        except Exception as e:
-            QMessageBox.warning(self, "Template Error", f"Error processing template: {e}")
-            return
-
-        # Ask user where to save the file
-        suggested_name = Path(template_name).name  # Get filename without folder
         output_file, _ = QFileDialog.getSaveFileName(
-            self,
-            "Save Generated File",
-            str(library.get_project_generation_dir() / suggested_name),
-            "All Files (*)"
+            self, "Save Generated File",
+            str(library.get_project_generation_dir() / Path(template_name).name),
+            "All Files (*)",
         )
-
         if not output_file:
             return
+        output_path = Path(output_file)
+        title = self.details_panel.get_title()
+        values = dict(self.details_panel.get_custom_field_values(apply_defaults=True))
 
-        # Save the file
-        try:
-            Path(output_file).write_text(generated_content, encoding="utf-8")
-            self._show_status(f"Generated: {Path(output_file).name}")
+        def build():
+            generated = content
+            if not isinstance(content, bytes):
+                context = build_token_context(None, title, "", values, resolve_extra_tokens=True)
+                generated = substitute_tokens(content, _with_file_context(context, output_path.name))
+            return FileNode("", is_folder=True, children=[FileNode(
+                output_path.name, content=generated, is_binary=isinstance(generated, bytes),
+            )])
 
-            # Open the file location
-            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(output_file).parent))):
-                if sys.platform == "darwin":
-                    os.system(f'open -R "{output_file}"')
-        except Exception as e:
-            QMessageBox.warning(self, "Save Error", f"Failed to save file: {e}")
+        # QFileDialog already asks for confirmation before replacing this file.
+        self._start_generation(build, output_path.parent,
+                               success_message=f"Generated: {output_path.name}",
+                               overwrite_confirmed=True)
 
     def _prompt_file_conflict(self, path: Path, output_root: Path, is_folder: bool) -> str:
         """Prompt the user on file/folder conflicts during generation."""
@@ -1866,6 +1794,11 @@ class MakeProjectWindow(QMainWindow):
 
     def _check_for_updates(self, manual=False):
         """Check for updates from GitHub."""
+        if self._closing:
+            return
+        checker = getattr(self, "update_checker", None)
+        if checker is not None and checker.isRunning():
+            return
         self.update_checker = UpdateChecker()
         self.update_checker.update_available.connect(
             lambda v, u: self._on_update_available(v, u, manual)
@@ -1921,6 +1854,21 @@ class MakeProjectWindow(QMainWindow):
         dialog = self._update_dialog
         if not dialog:
             return
+
+        if self._has_any_unsaved_changes():
+            unsaved = UnsavedChangesDialog(dialog)
+            if unsaved.exec() != QDialog.DialogCode.Accepted:
+                dialog.mark_finished(False, "Update cancelled; your edits are still open.")
+                return
+            if unsaved.choice == UnsavedChangesDialog.Choice.SAVE:
+                try:
+                    self._save_all_changes()
+                except (OSError, ValueError) as exc:
+                    dialog.mark_finished(False, f"Could not save changes: {exc}")
+                    return
+                if self._has_any_unsaved_changes():
+                    dialog.mark_finished(False, "Save your pending edits before updating.")
+                    return
 
         dialog.set_progress(0)
         dialog.set_status("Downloading update...")
