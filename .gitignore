@@ -33,6 +33,10 @@ __pycache__
 # Egg-info for pip
 *.egg-info
 
+#--- Python ---#
+# AI helper scripts for testing
+_AI
+
 #--- Custom ---#
 _archive
 
