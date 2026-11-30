@@ -7,15 +7,27 @@ import sys
 import unittest
 from unittest.mock import Mock
 
-from PyQt6.QtCore import QEvent, Qt
-from PyQt6.QtGui import QTextCursor
-from PyQt6.QtTest import QTest
+from PyQt6.QtCore import QEvent, QObject, Qt
+from PyQt6.QtGui import QInputMethodEvent, QKeyEvent, QTextCursor
+from PyQt6.QtTest import QSignalSpy, QTest
 from PyQt6.QtWidgets import QApplication
 
 from makeproject.ui.editors import CodeEditor
 
 
 APP = QApplication.instance() or QApplication([])
+
+
+class PopupVisibilityEvents(QObject):
+    def __init__(self, popup):
+        super().__init__(popup)
+        self.events = []
+        popup.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.Hide, QEvent.Type.Show):
+            self.events.append(event.type())
+        return False
 
 
 class CompletionUITests(unittest.TestCase):
@@ -71,6 +83,91 @@ class CompletionUITests(unittest.TestCase):
         self.select("presentation.typ")
         QTest.keyClick(self.editor, Qt.Key.Key_Return)
         self.assertEqual(self.editor.toPlainText(), "- file_template: presentation.typ")
+
+    def test_typing_preserves_visible_popup_and_selected_unchanged_suggestion(self):
+        self.text("- file_template: pre")
+        self.show()
+        self.select("preamble/presentation.typ")
+        watcher = PopupVisibilityEvents(self.controller.popup)
+        resets = QSignalSpy(self.controller.model.modelReset)
+        row = self.controller.model.item(1)
+        QTest.keyClicks(self.editor, "s")
+        self.assertTrue(self.controller.popup.isVisible())
+        self.assertEqual(self.controller.popup.currentIndex().data(), "preamble/presentation.typ")
+        self.assertIs(self.controller.model.item(1), row)
+        self.assertEqual(watcher.events, [])
+        self.assertEqual(len(resets), 0)
+        QTest.qWait(160)
+        self.assertEqual(watcher.events, [])
+        QTest.keyClick(self.editor, Qt.Key.Key_Tab)
+        self.assertEqual(self.editor.toPlainText(), "- file_template: preamble/presentation.typ")
+
+    def test_filtering_and_backspace_update_without_hiding(self):
+        self.text("- file_template: ")
+        self.show()
+        self.select("presentation.typ")
+        watcher = PopupVisibilityEvents(self.controller.popup)
+        QTest.keyClicks(self.editor, "pre")
+        self.assertTrue(self.controller.popup.isVisible())
+        self.assertEqual(self.controller.model.rowCount(), 2)
+        self.assertEqual(self.controller.popup.currentIndex().data(), "presentation.typ")
+        for _ in range(3):
+            QTest.keyClick(self.editor, Qt.Key.Key_Backspace)
+        self.assertEqual(self.controller.model.rowCount(), 4)
+        self.assertEqual(self.controller.popup.currentIndex().data(), "presentation.typ")
+        self.assertEqual(watcher.events, [])
+
+    def test_new_results_are_current_before_immediate_acceptance(self):
+        self.text("- file_template: ")
+        self.show()
+        self.select("main.py")
+        watcher = PopupVisibilityEvents(self.controller.popup)
+        QTest.keyClicks(self.editor, "pres")
+        # No timer wait: the selected row must correspond to the new prefix.
+        chosen = self.controller.popup.currentIndex().data()
+        self.assertIn(chosen, ("presentation.typ", "preamble/presentation.typ"))
+        self.assertEqual(watcher.events, [])
+        QTest.keyClick(self.editor, Qt.Key.Key_Tab)
+        self.assertEqual(self.editor.toPlainText(), "- file_template: " + chosen)
+
+    def test_popup_typing_and_shift_do_not_reopen_the_window(self):
+        self.text("- file_template: pre")
+        self.show()
+        watcher = PopupVisibilityEvents(self.controller.popup)
+        QTest.keyClick(self.controller.popup, Qt.Key.Key_Shift)
+        QApplication.sendEvent(self.controller.popup, QKeyEvent(
+            QEvent.Type.KeyPress, Qt.Key.Key_S, Qt.KeyboardModifier.ShiftModifier, "S",
+        ))
+        self.assertEqual(self.editor.toPlainText(), "- file_template: preS")
+        self.assertTrue(self.controller.popup.isVisible())
+        self.assertEqual(watcher.events, [])
+
+    def test_input_method_commit_keeps_suggestions_visible(self):
+        self.data["file_templates"] = ("résumé.typ", "résultat.typ")
+        self.text("- file_template: r")
+        self.show()
+        watcher = PopupVisibilityEvents(self.controller.popup)
+        event = QInputMethodEvent()
+        event.setCommitString("é")
+        QApplication.sendEvent(self.editor, event)
+        self.assertEqual(self.editor.toPlainText(), "- file_template: ré")
+        self.assertTrue(self.controller.popup.isVisible())
+        self.assertEqual(self.controller.model.rowCount(), 2)
+        self.assertEqual(watcher.events, [])
+
+    def test_no_matches_hide_popup_and_escape_prevents_delayed_reopening(self):
+        self.text("- file_template: pre")
+        self.show()
+        QTest.keyClicks(self.editor, "zzzz")
+        self.assertFalse(self.controller.popup.isVisible())
+        QTest.qWait(150)
+        self.assertFalse(self.controller.popup.isVisible())
+        self.text("- file_template: pre")
+        self.show()
+        QTest.keyClicks(self.editor, "s")
+        QTest.keyClick(self.editor, Qt.Key.Key_Escape)
+        QTest.qWait(150)
+        self.assertFalse(self.controller.popup.isVisible())
 
     def test_keyword_completion_adds_colon_without_eating_next_line(self):
         source = "- fil\n- folder: src"

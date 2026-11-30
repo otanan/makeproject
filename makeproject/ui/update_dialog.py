@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .dialog_utils import style_default_dialog_button
+from .dialog_utils import style_default_dialog_button, style_dialog_message
 from .title_bar import DialogTitleBar
 
 class UpdateDialog(QDialog):
@@ -26,7 +26,8 @@ class UpdateDialog(QDialog):
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setModal(True)
-        self.setMinimumWidth(450)
+        self.setMinimumWidth(420)
+        self.setWindowTitle("Update available")
 
         self._is_updating = False
 
@@ -35,19 +36,21 @@ class UpdateDialog(QDialog):
         container.setObjectName("dialogContainer")
 
         # Create custom title bar
-        title_bar = DialogTitleBar("Update Available", container)
+        title_bar = DialogTitleBar("Update available", container)
         title_bar.close_clicked.connect(self.reject)
 
         self.message_label = QLabel(
             f"A new version ({version}) is available. Download and install?"
         )
-        self.message_label.setWordWrap(True)
+        style_dialog_message(self.message_label)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setVisible(False)
 
         self.status_label = QLabel("")
+        self.status_label.setProperty("class", "muted")
+        self.status_label.setWordWrap(True)
         self.status_label.setVisible(False)
 
         progress_layout = QHBoxLayout()
@@ -71,10 +74,11 @@ class UpdateDialog(QDialog):
 
         # Content area with margins
         content = QVBoxLayout()
-        content.setContentsMargins(20, 16, 20, 16)
+        content.setContentsMargins(20, 20, 20, 18)
         content.setSpacing(12)
         content.addWidget(self.message_label)
         content.addLayout(progress_layout)
+        content.addSpacing(6)
         content.addLayout(buttons_layout)
 
         container_layout.addLayout(content)
@@ -86,6 +90,7 @@ class UpdateDialog(QDialog):
 
         self.update_button.clicked.connect(self._on_update_clicked)
         self.cancel_button.clicked.connect(self.reject)
+        self.update_button.setFocus()
 
     def _on_update_clicked(self):
         if self._is_updating:

@@ -26,6 +26,7 @@ a = Analysis(
         ('makeproject/styles_base.qss', 'makeproject'),
         ('makeproject/styles_dark.qss', 'makeproject'),
         ('makeproject/styles_light.qss', 'makeproject'),
+        ('makeproject/icons/*.svg', 'makeproject/icons'),
     ],
     hiddenimports=["pkgutil"],
     hookspath=[],

@@ -20,11 +20,12 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
     QFrame, QLabel, QPushButton, QFileDialog, QMessageBox, QStackedWidget,
-    QProgressBar, QDialog, QLineEdit, QPlainTextEdit, QTextEdit
+    QProgressBar, QDialog, QLineEdit, QPlainTextEdit, QTextEdit, QSizePolicy
 )
 
-from ..styles import load_qss, get_code_font
+from ..styles import load_qss, get_code_font, get_ui_font
 from ..constants import Timing
+from ..widgets import ToggleSwitch
 from ..highlighter import YAMLHighlighter
 from ..template_engine import (
     parse_yaml, build_token_context, build_file_tree,
@@ -32,6 +33,7 @@ from ..template_engine import (
     substitute_tokens, parse_template_metadata_with_error,
 )
 from .. import library
+from .. import appearance
 from ..preview import PreviewController, PreviewRequest
 from ..generation import GenerationJob
 from ..completion_catalog import CompletionCatalog
@@ -43,6 +45,7 @@ from ..updater import (
     relaunch_app,
 )
 from .title_bar import TitleBar
+from .workspace_splitter import WorkspaceSplitter
 from .panels import (
     ProjectTemplatesPanel, FileTemplatesPanel, DetailsPanel, PreviewPanel,
     CustomTokensPanel, SegmentedControl
@@ -73,7 +76,9 @@ class MakeProjectWindow(QMainWindow):
         library.initialize()
         cleanup_updates()
 
-        self._dark_mode = library.get_preference("dark_mode", True)
+        self._appearance_mode = appearance.load_appearance_mode()
+        self._dark_mode = appearance.resolve_dark_mode(self._appearance_mode)
+        self._settings_dialog = None
         self._is_maximized = False
         self._last_valid_tree = None
         self._preview_revision = 0
@@ -105,12 +110,9 @@ class MakeProjectWindow(QMainWindow):
         self._restore_window_geometry()
         self._setup_signals()
         self._apply_theme()
+        QApplication.styleHints().colorSchemeChanged.connect(self._on_system_color_scheme_changed)
 
-        self.title_bar.dark_mode_toggle.blockSignals(True)
-        self.title_bar.dark_mode_toggle._checked = self._dark_mode
-        self.title_bar.dark_mode_toggle._thumb_position = 1.0 if self._dark_mode else 0.0
-        self.title_bar.dark_mode_toggle.update()
-        self.title_bar.dark_mode_toggle.blockSignals(False)
+        self._update_workspace_chrome()
 
         QTimer.singleShot(Timing.RESTORE_DELAY_MS, self._restore_last_template)
         if get_app_path() is not None:
@@ -119,7 +121,7 @@ class MakeProjectWindow(QMainWindow):
     def _setup_window(self):
         """Configure frameless window with translucent background."""
         self.setWindowTitle("MakeProject")
-        self.setMinimumSize(1200, 800)
+        self.setMinimumSize(1000, 680)
         self.resize(1400, 900)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -161,7 +163,8 @@ class MakeProjectWindow(QMainWindow):
         close_action.triggered.connect(self.close)
         self.addAction(close_action)
 
-        template_paths_action = QAction("Template Locations...", self)
+        template_paths_action = QAction("Settings…", self)
+        template_paths_action.setShortcut(QKeySequence("Ctrl+,"))
         template_paths_action.setMenuRole(QAction.MenuRole.PreferencesRole)
         template_paths_action.triggered.connect(self._configure_template_locations)
 
@@ -202,6 +205,13 @@ class MakeProjectWindow(QMainWindow):
         suggestions_action.triggered.connect(self._show_editor_suggestions)
         edit_menu.addAction(suggestions_action)
         edit_menu.aboutToShow.connect(self._update_edit_actions)
+
+        view_menu = menubar.addMenu("View")
+        self.dark_mode_action = QAction("Dark Mode", self)
+        self.dark_mode_action.setCheckable(True)
+        self.dark_mode_action.setChecked(self._dark_mode)
+        self.dark_mode_action.toggled.connect(self._toggle_dark_mode)
+        view_menu.addAction(self.dark_mode_action)
 
         help_menu = menubar.addMenu("Help")
 
@@ -262,22 +272,24 @@ class MakeProjectWindow(QMainWindow):
 
         content = QWidget()
         content_layout = QHBoxLayout(content)
-        content_layout.setContentsMargins(12, 12, 12, 12)
-        content_layout.setSpacing(12)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
 
-        main_splitter = QSplitter(Qt.Orientation.Horizontal)
+        main_splitter = WorkspaceSplitter()
+        main_splitter.setObjectName("workspaceSplitter")
+        main_splitter.setHandleWidth(6)
         self._main_splitter = main_splitter
 
         self.project_templates_panel = ProjectTemplatesPanel(
             draft_store=self._project_template_drafts
         )
         self.project_templates_panel._restore_folder_states()
-        self.project_templates_panel.setMinimumWidth(200)
-        self.project_templates_panel.setMaximumWidth(300)
+        self.project_templates_panel.setMinimumWidth(160)
         main_splitter.addWidget(self.project_templates_panel)
         main_splitter.setCollapsible(0, False)
 
         center_splitter = QSplitter(Qt.Orientation.Vertical)
+        center_splitter.setHandleWidth(6)
         center_splitter.setMinimumWidth(300)  # Prevent center section from being hidden
         self._center_splitter = center_splitter
 
@@ -286,13 +298,21 @@ class MakeProjectWindow(QMainWindow):
         yaml_panel.setProperty("class", "panel")
         yaml_panel.setMinimumHeight(150)  # Prevent panel from being hidden
         yaml_layout = QVBoxLayout(yaml_panel)
-        yaml_layout.setContentsMargins(12, 12, 12, 12)
+        yaml_layout.setContentsMargins(12, 8, 12, 8)
         yaml_layout.setSpacing(8)
 
-        yaml_header = QLabel("PROJECT YAML")
+        yaml_header = QLabel("Project YAML")
         yaml_header.setProperty("class", "panelHeader")
         yaml_header.setToolTip("YAML configuration defining project structure")
-        yaml_layout.addWidget(yaml_header)
+        yaml_heading = QHBoxLayout()
+        yaml_heading.addWidget(yaml_header)
+        self.yaml_filename_label = QLabel()
+        self.yaml_filename_label.setProperty("class", "reference")
+        self.yaml_filename_label.setMinimumWidth(0)
+        self.yaml_filename_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.yaml_filename_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        yaml_heading.addWidget(self.yaml_filename_label, 1)
+        yaml_layout.addLayout(yaml_heading)
 
         self.yaml_editor = CodeEditor(
             indent_size=2,
@@ -311,9 +331,9 @@ class MakeProjectWindow(QMainWindow):
         bottom_container.setMinimumHeight(200)  # Prevent panel from being hidden
         bottom_layout = QVBoxLayout(bottom_container)
         bottom_layout.setContentsMargins(0, 0, 0, 0)
-        bottom_layout.setSpacing(6)
+        bottom_layout.setSpacing(0)
 
-        self.bottom_tabs = SegmentedControl(["File Templates", "Custom Tokens"])
+        self.bottom_tabs = SegmentedControl(["File templates", "Custom tokens"])
         bottom_layout.addWidget(self.bottom_tabs)
 
         self.bottom_stack = QStackedWidget()
@@ -330,21 +350,32 @@ class MakeProjectWindow(QMainWindow):
 
         main_splitter.addWidget(center_splitter)
 
-        right_container = QWidget()
-        right_container.setMinimumWidth(250)  # Prevent right panel from being hidden
-        right_layout = QVBoxLayout(right_container)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(12)
+        right_container = QSplitter(Qt.Orientation.Vertical)
+        self._inspector_splitter = right_container
+        right_container.setObjectName("inspectorSplitter")
+        right_container.setHandleWidth(6)
+        right_container.setMinimumWidth(240)
+        right_container.setChildrenCollapsible(False)
 
         self.details_panel = DetailsPanel()
-        right_layout.addWidget(self.details_panel)
+        right_container.addWidget(self.details_panel)
 
         self.preview_panel = PreviewPanel()
-        right_layout.addWidget(self.preview_panel, 1)
+        right_container.addWidget(self.preview_panel)
+        right_container.setStretchFactor(0, 0)
+        right_container.setStretchFactor(1, 1)
+        right_container.setSizes([200, 580])
 
-        generate_bar = QFrame()
-        generate_layout = QHBoxLayout(generate_bar)
-        generate_layout.setContentsMargins(12, 12, 12, 12)
+        status_footer = QFrame()
+        status_footer.setObjectName("statusFooter")
+        generate_layout = QHBoxLayout(status_footer)
+        generate_layout.setContentsMargins(13, 5, 13, 5)
+        generate_layout.setSpacing(10)
+        self.workspace_path_label = QLabel()
+        self.workspace_path_label.setProperty("class", "reference")
+        self.workspace_path_label.setMinimumWidth(0)
+        self.workspace_path_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        generate_layout.addWidget(self.workspace_path_label, 1)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setMaximumWidth(200)
@@ -352,33 +383,33 @@ class MakeProjectWindow(QMainWindow):
         generate_layout.addWidget(self.progress_bar)
 
         self.status_label = QLabel()
-        self.status_label.setWordWrap(True)
-        self.status_label.setProperty("class", "muted")
-        generate_layout.addWidget(self.status_label, 1)
+        self.status_label.setProperty("class", "reference")
+        self.status_label.setMinimumWidth(0)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        generate_layout.addWidget(self.status_label, 2)
         self._status_timer = QTimer(self)
         self._status_timer.setSingleShot(True)
         self._status_timer.timeout.connect(self._clear_status)
 
-        self.generate_btn = QPushButton("Generate Project")
+        self.generate_btn = QPushButton("Generate project")
         self.generate_btn.setObjectName("primaryButton")
-        self.generate_btn.setMinimumWidth(150)
         self.generate_btn.setToolTip("Generate project (⌘⌥Enter)")
         self.generate_btn.clicked.connect(self._generate_project)
         self.cancel_generation_btn = QPushButton("Cancel")
         self.cancel_generation_btn.clicked.connect(self._cancel_generation)
         self.cancel_generation_btn.hide()
-        generate_layout.addWidget(self.cancel_generation_btn)
-        generate_layout.addWidget(self.generate_btn)
-
-        right_layout.addWidget(generate_bar)
+        self.title_bar.add_toolbar_widget(self.cancel_generation_btn)
+        self.title_bar.add_toolbar_widget(self.generate_btn)
 
         main_splitter.addWidget(right_container)
         main_splitter.setCollapsible(1, False)
         main_splitter.setCollapsible(2, False)
-        main_splitter.setSizes([220, 500, 400])
+        main_splitter.setSizes([220, 780, 350])
 
         content_layout.addWidget(main_splitter)
-        main_layout.addWidget(content)
+        main_layout.addWidget(content, 1)
+        main_layout.addWidget(status_footer)
 
     def _restore_splitter_state(self, splitter: QSplitter, state_b64: str | None):
         if not splitter or not state_b64:
@@ -398,6 +429,10 @@ class MakeProjectWindow(QMainWindow):
         self._restore_splitter_state(
             self._center_splitter,
             prefs.get("splitter_center"),
+        )
+        self._restore_splitter_state(
+            self._inspector_splitter,
+            prefs.get("splitter_inspector"),
         )
         self._restore_splitter_state(
             self.preview_panel.splitter,
@@ -434,6 +469,9 @@ class MakeProjectWindow(QMainWindow):
         prefs["splitter_preview"] = base64.b64encode(
             self.preview_panel.splitter.saveState()
         ).decode("ascii")
+        prefs["splitter_inspector"] = base64.b64encode(
+            self._inspector_splitter.saveState()
+        ).decode("ascii")
         prefs["splitter_file_templates"] = base64.b64encode(
             self.file_templates_panel.splitter.saveState()
         ).decode("ascii")
@@ -456,13 +494,14 @@ class MakeProjectWindow(QMainWindow):
         self.title_bar.close_clicked.connect(self.close)
         self.title_bar.maximize_clicked.connect(self._toggle_maximize)
         self.title_bar.minimize_clicked.connect(self.showMinimized)
-        self.title_bar.dark_mode_toggle.toggled.connect(self._toggle_dark_mode)
 
         self.project_templates_panel.template_selected.connect(self._load_project_template)
         self.project_templates_panel.save_requested.connect(self._save_project)
         self.project_templates_panel.new_template_requested.connect(self._new_project_template)
         self.project_templates_panel.clear_requested.connect(self._clear_project_view)
         self.project_templates_panel.template_renamed.connect(self._on_project_template_renamed)
+        self.project_templates_panel.references_changed.connect(self._on_template_references_changed)
+        self.file_templates_panel.references_changed.connect(self._on_template_references_changed)
         self.project_templates_panel.template_delete_requested.connect(
             self._on_project_template_delete_requested
         )
@@ -480,6 +519,11 @@ class MakeProjectWindow(QMainWindow):
         self.details_panel.values_changed.connect(self._schedule_preview_update_without_animation)
 
         self.bottom_tabs.index_changed.connect(self.bottom_stack.setCurrentIndex)
+        self.bottom_tabs.index_changed.connect(self._update_workspace_chrome)
+        self.file_templates_panel.editor.textChanged.connect(self._update_workspace_chrome)
+        self.custom_tokens_panel.editor.textChanged.connect(self._update_workspace_chrome)
+        self.file_templates_panel.templates_changed.connect(self._update_workspace_chrome)
+        self.custom_tokens_panel.tokens_changed.connect(self._update_workspace_chrome)
 
         self.file_templates_panel.insert_reference.connect(self._insert_template_reference)
         self.file_templates_panel.template_delete_requested.connect(
@@ -516,20 +560,46 @@ class MakeProjectWindow(QMainWindow):
         # Apply to application level so context menus inherit styles properly
         app = QApplication.instance()
         if app:
+            app.setFont(get_ui_font(ui_font_size))
             app.setStyleSheet(qss)
         else:
             self.setStyleSheet(qss)
 
         self.yaml_editor.set_dark_mode(self._dark_mode)
-        self.file_templates_panel.editor.set_dark_mode(self._dark_mode)
+        self.project_templates_panel.set_dark_mode(self._dark_mode)
+        self.file_templates_panel.set_dark_mode(self._dark_mode)
         self.custom_tokens_panel.set_dark_mode(self._dark_mode)
         self.preview_panel.set_dark_mode(self._dark_mode)
+        self._main_splitter.set_dark_mode(self._dark_mode)
+        for toggle in self.findChildren(ToggleSwitch):
+            toggle.set_dark_mode(self._dark_mode)
 
     def _toggle_dark_mode(self, checked: bool):
-        """Toggle between dark and light mode."""
-        self._dark_mode = checked
-        self._apply_theme()
-        library.set_preference("dark_mode", checked)
+        """The View action selects an explicit light or dark appearance."""
+        self._set_appearance_mode("dark" if checked else "light")
+
+    def _set_appearance_mode(self, mode: str, *, persist=True, system_scheme=None):
+        if mode not in appearance.APPEARANCE_MODES:
+            raise ValueError(f"Unknown appearance mode: {mode}")
+        self._appearance_mode = mode
+        dark_mode = appearance.resolve_dark_mode(mode, system_scheme)
+        changed = self._dark_mode != dark_mode
+        self._dark_mode = dark_mode
+        self.dark_mode_action.blockSignals(True)
+        self.dark_mode_action.setChecked(dark_mode)
+        self.dark_mode_action.blockSignals(False)
+        if changed:
+            self._apply_theme()
+        if self._settings_dialog is not None:
+            self._settings_dialog.set_resolved_dark_mode(dark_mode)
+            self._apply_ui_font_size(self._settings_dialog.ui_font_size())
+        if persist:
+            appearance.save_appearance_mode(mode, dark_mode)
+
+    def _on_system_color_scheme_changed(self, scheme):
+        """Follow OS changes only when the user selected System."""
+        if self._appearance_mode == "system":
+            self._set_appearance_mode("system", persist=False, system_scheme=scheme)
 
     def _increase_font_size(self):
         """Increase the editor font size by 1pt."""
@@ -558,6 +628,7 @@ class MakeProjectWindow(QMainWindow):
         font = get_code_font(size)
         self.yaml_editor.setFont(font)
         self.file_templates_panel.editor.setFont(font)
+        self.preview_panel.content_view.setFont(font)
         self.custom_tokens_panel.apply_font_size(size)
 
     def _apply_ui_font_size(self, size: int):
@@ -567,9 +638,14 @@ class MakeProjectWindow(QMainWindow):
         # Apply to application level so context menus inherit styles properly
         app = QApplication.instance()
         if app:
+            app.setFont(get_ui_font(size))
             app.setStyleSheet(qss)
         else:
             self.setStyleSheet(qss)
+        # Synchronize row heights after their inherited fonts change, without
+        # rebuilding the library or interrupting an inline name edit.
+        self.project_templates_panel.set_dark_mode(self._dark_mode)
+        self.file_templates_panel.set_dark_mode(self._dark_mode)
 
     def _toggle_maximize(self):
         """Toggle window maximized state."""
@@ -715,6 +791,42 @@ class MakeProjectWindow(QMainWindow):
             library.set_preference("last_template", new_name)
         if self.project_templates_panel.is_current_template(new_name):
             self.preview_panel.set_project_name(new_name)
+
+    def _validate_reference_refactor(self, kind, old_name, new_name):
+        from ..refactoring import rewrite_template_references
+        current = self.project_templates_panel.get_current_template_name()
+        candidates = [(name, text) for name, text in self._project_template_drafts.items() if name != current]
+        candidates.append((current or "Unsaved project", self.yaml_editor.toPlainText()))
+        candidates.append((f"{current or 'Unsaved project'} (saved baseline)", self.project_templates_panel._original_content))
+        for name, text in candidates:
+            try:
+                rewrite_template_references(text, kind, old_name, new_name)
+            except ValueError as exc:
+                raise ValueError(f'Cannot update references in "{name}". {exc}') from exc
+
+    def _on_template_references_changed(self, kind, old_name, new_name):
+        """Keep the live document and cached drafts in step with the saved refactor."""
+        from ..refactoring import rewrite_template_references
+        from .refactor_edits import replace_preserving_editor_state
+        panel = self.project_templates_panel
+        current = panel.get_current_template_name()
+        for name, text in list(self._project_template_drafts.items()):
+            if name != current:
+                self._project_template_drafts[name] = rewrite_template_references(text, kind, old_name, new_name)
+        panel._original_content = rewrite_template_references(panel._original_content, kind, old_name, new_name)
+        before = self.yaml_editor.toPlainText()
+        after = rewrite_template_references(before, kind, old_name, new_name)
+        self.yaml_editor.blockSignals(True)
+        try:
+            replace_preserving_editor_state(self.yaml_editor, after)
+        finally:
+            self.yaml_editor.blockSignals(False)
+        panel.mark_unsaved_changes(after)
+        self._stash_current_project_template()
+        self._completion_catalog.invalidate()
+        self._update_edit_actions()
+        self._schedule_preview_update_without_animation()
+        self._show_status(f"Updated template references: {old_name} → {new_name}")
 
     def _on_project_template_delete_requested(self, name: str):
         self._completion_catalog.invalidate()
@@ -871,6 +983,7 @@ class MakeProjectWindow(QMainWindow):
         python_preamble = library.get_python_preamble()
         ui_font_size = library.get_ui_font_size()
         editor_font_size = library.get_editor_font_size()
+        previous_appearance_mode = self._appearance_mode
         old_python_interpreter_path = python_interpreter_path
         old_python_preamble = python_preamble or ""
         dialog = TemplatePathsDialog(
@@ -889,14 +1002,22 @@ class MakeProjectWindow(QMainWindow):
             editor_font_size,
             dark_mode=self._dark_mode,
             parent=self,
+            appearance_mode=self._appearance_mode,
         )
         # Apply font size changes in real-time as user adjusts the spinboxes
         dialog.ui_font_size_changed.connect(self._apply_ui_font_size)
         dialog.editor_font_size_changed.connect(self._apply_editor_font_size)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        dialog.appearance_mode_changed.connect(self._set_appearance_mode)
+        self._settings_dialog = dialog
+        try:
+            result = dialog.exec()
+        finally:
+            self._settings_dialog = None
+        if result != QDialog.DialogCode.Accepted:
             # Revert font sizes if dialog was cancelled
             self._apply_ui_font_size(ui_font_size)
             self._apply_editor_font_size(editor_font_size)
+            self._set_appearance_mode(previous_appearance_mode)
             return
 
         # Save font sizes if changed
@@ -904,6 +1025,8 @@ class MakeProjectWindow(QMainWindow):
             library.set_ui_font_size(dialog.ui_font_size())
         if dialog.editor_font_size_was_changed():
             library.set_editor_font_size(dialog.editor_font_size())
+        if dialog.appearance_mode_was_changed():
+            self._set_appearance_mode(dialog.appearance_mode())
 
         new_project_path = self._normalize_template_path(
             dialog.project_path_text(),
@@ -1225,6 +1348,11 @@ class MakeProjectWindow(QMainWindow):
         return False
 
     def closeEvent(self, event):
+        if self.file_templates_panel._import_job is not None:
+            self._show_status("Finishing file import before closing…")
+            self._close_retry_timer.start(100)
+            event.ignore()
+            return
         running_updates = [
             worker for worker in (
                 getattr(self, "update_checker", None),
@@ -1279,11 +1407,27 @@ class MakeProjectWindow(QMainWindow):
     def _show_status(self, message: str, duration=3000):
         """Show nonmodal feedback for saves and generation."""
         self.status_label.setText(message)
+        self.status_label.setToolTip(message)
         self._status_timer.start(duration)
 
     def _clear_status(self):
         """Clear transient feedback."""
-        self.status_label.clear()
+        self._status_timer.stop()
+        self._update_workspace_chrome()
+
+    def _update_workspace_chrome(self, *_args):
+        """Keep toolbar context and quiet save feedback current without rebuilding panes."""
+        name = self.project_templates_panel.get_template_name() or ""
+        self.title_bar.set_project_name(name.rsplit("/", 1)[-1])
+        self.workspace_path_label.setText(name.replace("/", " / "))
+        self.workspace_path_label.setToolTip(name)
+        filename = f"{name.rsplit('/', 1)[-1]}.yaml" if name else ""
+        self.yaml_filename_label.setText(filename)
+        self.yaml_filename_label.setToolTip(filename)
+        if not self._status_timer.isActive():
+            status = "Unsaved changes" if self._has_any_unsaved_changes() else "All changes saved"
+            self.status_label.setText(status)
+            self.status_label.setToolTip(status)
 
     def _new_project(self):
         """Create a new project with default YAML content."""
@@ -1376,6 +1520,7 @@ class MakeProjectWindow(QMainWindow):
         self.preview_panel.update_tree(None)
         self.preview_panel.set_project_name(None)
         library.set_preference("last_template", None)
+        self._update_workspace_chrome()
 
     def _focus_template_search(self):
         """Focus the template search box."""
@@ -1398,6 +1543,7 @@ class MakeProjectWindow(QMainWindow):
         """Update the unsaved indicator for project templates."""
         content = self.yaml_editor.toPlainText()
         self.project_templates_panel.mark_unsaved_changes(content)
+        self._update_workspace_chrome()
 
     def _restore_last_template(self):
         """Restore the last opened project template at startup."""
@@ -1489,6 +1635,7 @@ class MakeProjectWindow(QMainWindow):
 
     def _schedule_preview_update(self):
         """Schedule a debounced preview refresh."""
+        self._update_workspace_chrome()
         self._preview_revision += 1
         self._preview_timer.start(Timing.PREVIEW_DEBOUNCE_MS)
 
@@ -1554,6 +1701,11 @@ class MakeProjectWindow(QMainWindow):
                 token_name = token_match.group(1)
                 line = self._find_token_line(yaml_text, token_name)
                 message = f'Unknown token "{token_name}".'
+
+        if line is None:
+            keyword_match = re.search(r'Unknown keyword "([^"]+)"', message)
+            if keyword_match:
+                line = self._find_line_for_key(yaml_text, keyword_match.group(1))
 
         if line is None:
             shorthand_match = re.search(

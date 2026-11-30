@@ -10,6 +10,7 @@ from PyQt6.QtGui import QPainter, QColor, QTextCursor, QKeyEvent, QTextFormat
 from PyQt6.QtWidgets import (
     QWidget, QPlainTextEdit, QTextEdit, QFrame, QLabel
 )
+from .styles import theme_colors
 
 
 class ToggleSwitch(QWidget):
@@ -20,6 +21,7 @@ class ToggleSwitch(QWidget):
     def __init__(self, parent=None, checked=True):
         super().__init__(parent)
         self._checked = checked
+        self._dark_mode = True
         self._thumb_position = 1.0 if checked else 0.0
         
         self.setFixedSize(44, 24)
@@ -66,10 +68,8 @@ class ToggleSwitch(QWidget):
         track_rect = self.rect().adjusted(2, 4, -2, -4)
         track_radius = track_rect.height() / 2
         
-        if self._checked:
-            track_color = QColor("#4CAF50")  # Green when on (dark mode)
-        else:
-            track_color = QColor("#9E9E9E")  # Gray when off
+        colors = theme_colors(self._dark_mode)
+        track_color = QColor(colors["accent"] if self._checked else colors["disabled"])
         
         painter.setBrush(track_color)
         painter.setPen(Qt.PenStyle.NoPen)
@@ -89,9 +89,14 @@ class ToggleSwitch(QWidget):
                           thumb_radius * 2, thumb_radius * 2)
         
         # Thumb
-        painter.setBrush(QColor("#FFFFFF"))
+        painter.setBrush(QColor(colors["background"]))
         painter.drawEllipse(int(thumb_x - thumb_radius), int(thumb_y - thumb_radius), 
                           thumb_radius * 2, thumb_radius * 2)
+
+
+    def set_dark_mode(self, dark_mode):
+        self._dark_mode = dark_mode
+        self.update()
 
 
 class LineNumberArea(QWidget):
@@ -132,11 +137,12 @@ class IndentTextEdit(QPlainTextEdit):
         
         # Theme colors (updated by set_dark_mode)
         self._dark_mode = True
-        self._gutter_bg = QColor("#1E1E2E")
-        self._gutter_fg = QColor("#6C7086")
-        self._current_line_fg = QColor("#CDD6F4")
-        self._error_badge_bg = QColor("#FF5C5C")
-        self._warning_badge_bg = QColor("#F59E0B")
+        colors = theme_colors(True)
+        self._gutter_bg = QColor(colors["background"])
+        self._gutter_fg = QColor(colors["muted"])
+        self._current_line_fg = QColor(colors["text"])
+        self._error_badge_bg = QColor(colors["error"])
+        self._warning_badge_bg = QColor(colors["warning"])
         self._error_line = None
         self._warning_line = None
         
@@ -159,14 +165,12 @@ class IndentTextEdit(QPlainTextEdit):
     def set_dark_mode(self, dark_mode):
         """Update gutter colors and current line highlight for dark/light mode."""
         self._dark_mode = dark_mode
-        if dark_mode:
-            self._gutter_bg = QColor("#1E1E2E")
-            self._gutter_fg = QColor("#6C7086")
-            self._current_line_fg = QColor("#CDD6F4")
-        else:
-            self._gutter_bg = QColor("#F5F5F5")
-            self._gutter_fg = QColor("#999999")
-            self._current_line_fg = QColor("#333333")
+        colors = theme_colors(dark_mode)
+        self._gutter_bg = QColor(colors["field"] if self.objectName() == "settingsPreamble" else colors["background"])
+        self._gutter_fg = QColor(colors["muted"])
+        self._current_line_fg = QColor(colors["text"])
+        self._error_badge_bg = QColor(colors["error"])
+        self._warning_badge_bg = QColor(colors["warning"])
         self._update_placeholder_style()
         self.update()
         self.line_number_area.update()
@@ -291,10 +295,7 @@ class IndentTextEdit(QPlainTextEdit):
         if not self.isReadOnly() and self.hasFocus():
             selection = QTextEdit.ExtraSelection()
             
-            if self._dark_mode:
-                line_color = QColor("#2A2A3E")
-            else:
-                line_color = QColor("#E8E8E8")
+            line_color = QColor(theme_colors(self._dark_mode)["current_line"])
             
             selection.format.setBackground(line_color)
             selection.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
@@ -419,7 +420,7 @@ class IndentTextEdit(QPlainTextEdit):
         self.line_number_area.update()
 
     def _update_placeholder_style(self):
-        color = "#6C7086" if self._dark_mode else "#9CA3AF"
+        color = theme_colors(self._dark_mode)["muted"]
         self._placeholder_label.setStyleSheet(f"color: {color};")
         self._placeholder_label.setFont(self.font())
 

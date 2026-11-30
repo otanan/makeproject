@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .dialog_utils import style_default_dialog_button
+from .dialog_utils import style_default_dialog_button, style_dialog_message
 from .title_bar import DialogTitleBar
 
 
@@ -30,7 +30,8 @@ class DeleteConfirmationDialog(QDialog):
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setModal(True)
-        self.setMinimumWidth(450)  # 50% wider than default
+        self.setMinimumWidth(420)
+        self.setWindowTitle("Delete template")
         self._choice = self.Choice.CANCEL
 
         # Container widget that will receive QDialog styling
@@ -38,11 +39,11 @@ class DeleteConfirmationDialog(QDialog):
         container.setObjectName("dialogContainer")
 
         # Create custom title bar
-        title_bar = DialogTitleBar("Delete Template", container)
+        title_bar = DialogTitleBar("Delete template", container)
         title_bar.close_clicked.connect(self.reject)
 
         title = QLabel(f'Delete "{template_name}"?')
-        title.setWordWrap(True)
+        style_dialog_message(title)
 
         subtitle = QLabel("This action cannot be undone.")
         subtitle.setWordWrap(True)
@@ -68,10 +69,11 @@ class DeleteConfirmationDialog(QDialog):
         container_layout.addWidget(title_bar)
 
         content = QVBoxLayout()
-        content.setContentsMargins(20, 16, 20, 16)
+        content.setContentsMargins(20, 20, 20, 18)
         content.setSpacing(12)
         content.addWidget(title)
         content.addWidget(subtitle)
+        content.addSpacing(6)
         content.addLayout(button_row)
 
         container_layout.addLayout(content)
@@ -80,6 +82,7 @@ class DeleteConfirmationDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(container)
+        self.cancel_button.setFocus()
 
     def _on_delete(self):
         self._choice = self.Choice.DELETE
@@ -102,7 +105,8 @@ class DeleteFolderConfirmationDialog(QDialog):
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setModal(True)
-        self.setMinimumWidth(450)  # 50% wider than default
+        self.setMinimumWidth(420)
+        self.setWindowTitle("Delete folder")
         self._choice = self.Choice.CANCEL
 
         # Container widget that will receive QDialog styling
@@ -110,11 +114,11 @@ class DeleteFolderConfirmationDialog(QDialog):
         container.setObjectName("dialogContainer")
 
         # Create custom title bar
-        title_bar = DialogTitleBar("Delete Folder", container)
+        title_bar = DialogTitleBar("Delete folder", container)
         title_bar.close_clicked.connect(self.reject)
 
-        title = QLabel(f'Delete folder: "{folder_name}"?')
-        title.setWordWrap(True)
+        title = QLabel(f'Delete folder "{folder_name}"?')
+        style_dialog_message(title)
 
         if template_count > 0:
             template_word = "template" if template_count == 1 else "templates"
@@ -146,10 +150,11 @@ class DeleteFolderConfirmationDialog(QDialog):
         container_layout.addWidget(title_bar)
 
         content = QVBoxLayout()
-        content.setContentsMargins(20, 16, 20, 16)
+        content.setContentsMargins(20, 20, 20, 18)
         content.setSpacing(12)
         content.addWidget(title)
         content.addWidget(subtitle)
+        content.addSpacing(6)
         content.addLayout(button_row)
 
         container_layout.addLayout(content)
@@ -158,6 +163,7 @@ class DeleteFolderConfirmationDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(container)
+        self.cancel_button.setFocus()
 
     def _on_delete(self):
         self._choice = self.Choice.DELETE

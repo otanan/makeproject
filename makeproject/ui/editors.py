@@ -11,7 +11,7 @@ from PyQt6.QtGui import QTextDocument
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QToolButton
 
 from ..highlighter import FileTemplateHighlighter
-from ..styles import get_code_font
+from ..styles import get_code_font, theme_colors
 from ..widgets import IndentTextEdit
 
 
@@ -241,9 +241,10 @@ class CodeEditor(IndentTextEdit):
     def _update_find_style(self):
         if not self._find_bar:
             return
-        background = "#252536" if self._dark_mode else "#F5F5F5"
-        foreground = "#CDD6F4" if self._dark_mode else "#333333"
-        border = "#45475A" if self._dark_mode else "#D1D5DB"
+        colors = theme_colors(self._dark_mode)
+        background = colors["sidebar"]
+        foreground = colors["text"]
+        border = colors["border"]
         self._find_bar.setStyleSheet(
             f"#editorFindBar {{ background: {background}; border: 1px solid {border}; border-radius: 4px; }}"
             f"#editorFindBar QLabel, #editorFindBar QToolButton {{ color: {foreground}; background: transparent; border: none; }}"

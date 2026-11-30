@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .dialog_utils import style_default_dialog_button
+from .dialog_utils import style_default_dialog_button, style_dialog_message
 from .title_bar import DialogTitleBar
 
 
@@ -31,7 +31,8 @@ class UnsavedChangesDialog(QDialog):
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setModal(True)
-        self.setMinimumWidth(450)
+        self.setMinimumWidth(420)
+        self.setWindowTitle("Unsaved changes")
         self._choice = self.Choice.CANCEL
 
         # Container widget that will receive QDialog styling
@@ -39,18 +40,18 @@ class UnsavedChangesDialog(QDialog):
         container.setObjectName("dialogContainer")
 
         # Create custom title bar
-        title_bar = DialogTitleBar("Unsaved Changes", container)
+        title_bar = DialogTitleBar("Unsaved changes", container)
         title_bar.close_clicked.connect(self.reject)
 
         title = QLabel("You have unsaved changes.")
-        title.setWordWrap(True)
+        style_dialog_message(title)
 
         subtitle = QLabel("Do you want to save your changes before quitting?")
         subtitle.setWordWrap(True)
         subtitle.setProperty("class", "muted")
 
-        self.save_button = QPushButton("Save All")
-        self.discard_button = QPushButton("Quit Without Saving")
+        self.save_button = QPushButton("Save all")
+        self.discard_button = QPushButton("Quit without saving")
         self.cancel_button = QPushButton("Cancel")
 
         self.discard_button.setProperty("class", "dangerButton")
@@ -72,10 +73,11 @@ class UnsavedChangesDialog(QDialog):
         container_layout.addWidget(title_bar)
 
         content = QVBoxLayout()
-        content.setContentsMargins(20, 16, 20, 16)
+        content.setContentsMargins(20, 20, 20, 18)
         content.setSpacing(12)
         content.addWidget(title)
         content.addWidget(subtitle)
+        content.addSpacing(6)
         content.addLayout(button_row)
 
         container_layout.addLayout(content)
@@ -84,6 +86,7 @@ class UnsavedChangesDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(container)
+        self.cancel_button.setFocus()
 
     def _on_save(self):
         self._choice = self.Choice.SAVE

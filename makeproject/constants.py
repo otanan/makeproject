@@ -11,8 +11,8 @@ class Colors:
     """Color constants used throughout the application."""
 
     # Primary colors
-    PRIMARY_GREEN = "#4CAF50"
-    ACCENT_TEAL = "#1ABC9D"
+    PRIMARY_GREEN = "#247b70"
+    ACCENT_TEAL = "#85bcb1"
 
     # Status colors
     ERROR_RED = "#E74C3C"
@@ -20,14 +20,14 @@ class Colors:
     SUCCESS_GREEN = PRIMARY_GREEN
 
     # UI element colors (dark theme)
-    DARK_COMMENT = "#6C7086"
-    DARK_BACKGROUND = "#1E1E1E"
-    DARK_FOREGROUND = "#D4D4D4"
+    DARK_COMMENT = "#a1a4ad"
+    DARK_BACKGROUND = "#202124"
+    DARK_FOREGROUND = "#e1e2e5"
 
     # UI element colors (light theme)
-    LIGHT_COMMENT = "#9CA3AF"
+    LIGHT_COMMENT = "#686b73"
     LIGHT_BACKGROUND = "#FFFFFF"
-    LIGHT_FOREGROUND = "#1F2937"
+    LIGHT_FOREGROUND = "#292b30"
 
     # Toggle switch colors
     TOGGLE_ON = PRIMARY_GREEN
@@ -35,20 +35,20 @@ class Colors:
     TOGGLE_THUMB = "#FFFFFF"
 
     # Code highlighting colors (dark theme)
-    DARK_KEYWORD = "#C586C0"
-    DARK_STRING = "#CE9178"
-    DARK_NUMBER = "#B5CEA8"
-    DARK_BUILTIN = "#4EC9B0"
+    DARK_KEYWORD = "#c5a5d6"
+    DARK_STRING = "#d4bd8b"
+    DARK_NUMBER = "#d5a799"
+    DARK_BUILTIN = "#c5a5d6"
 
     # Gutter colors
-    GUTTER_DARK_BG = "#1E1E1E"
-    GUTTER_DARK_FG = "#858585"
-    GUTTER_LIGHT_BG = "#F5F5F5"
-    GUTTER_LIGHT_FG = "#858585"
+    GUTTER_DARK_BG = "#202124"
+    GUTTER_DARK_FG = "#a1a4ad"
+    GUTTER_LIGHT_BG = "#ffffff"
+    GUTTER_LIGHT_FG = "#686b73"
 
     # Current line highlight
-    CURRENT_LINE_DARK = "#2A2A2A"
-    CURRENT_LINE_LIGHT = "#E8F2FF"
+    CURRENT_LINE_DARK = "#292b30"
+    CURRENT_LINE_LIGHT = "#f4f6f5"
 
 
 # ============================================================================
@@ -67,8 +67,8 @@ class FontSizes:
     MAX = 36
 
     # Relative size adjustments
-    HEADER_OFFSET = 2      # Headers are +2pt
-    BUTTON_OFFSET = 3      # Buttons are +3pt
+    HEADER_OFFSET = 0      # Headers share the normal UI size
+    BUTTON_OFFSET = 0
     BADGE_OFFSET = -2      # Badges are -2pt
 
 
@@ -77,10 +77,10 @@ class FontFamilies:
 
     # Code/monospace fonts
     CODE_FONTS = [
-        "Fira Code",
-        "JetBrains Mono",
         "SF Mono",
         "Menlo",
+        "Fira Code",
+        "JetBrains Mono",
         "Consolas",
         "Courier New",
         "monospace"
@@ -88,10 +88,11 @@ class FontFamilies:
 
     # UI fonts
     UI_FONTS = [
-        "Fira Sans",
-        "SF Pro Display",
+        ".AppleSystemUIFont",
+        "SF Pro Text",
         "Helvetica Neue",
         "Segoe UI",
+        "Fira Sans",
         "Arial",
         "sans-serif"
     ]
@@ -112,7 +113,7 @@ class Dimensions:
 
     # List items
     LIST_ITEM_HEIGHT = 28
-    LIST_ITEM_BASE_INDENT = 10      # Base left margin for all items
+    LIST_ITEM_BASE_INDENT = 2       # Compact inset; hierarchy is carried by tree guides
     LIST_ITEM_INDENT = 25           # Left margin for nested items (templates in folders)
 
     # Margins and spacing
@@ -141,7 +142,8 @@ class Timing:
     REFRESH_DEBOUNCE_MS = 100
     PREVIEW_DEBOUNCE_MS = 250
     CLICK_DEBOUNCE_MS = 250
-    FOLDER_CLICK_DEBOUNCE_MS = 50  # Near-instant response for folder clicks
+    FOLDER_CLICK_DEBOUNCE_MS = 0  # Apply on the next event-loop turn; no artificial click delay
+    FOLDER_RENAME_DOUBLE_CLICK_MS = 250  # Deliberate rename; slower repeat clicks toggle
     HISTORY_COMMIT_MS = 400
 
     # Delays

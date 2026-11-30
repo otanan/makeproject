@@ -13,10 +13,10 @@ from . import library
 
 # Code font fallback list
 CODE_FONT_FALLBACKS = [
-    "Fira Code",
-    "JetBrains Mono", 
     "SF Mono",
     "Menlo",
+    "Fira Code",
+    "JetBrains Mono",
     "Consolas",
     "Courier New",
     "monospace"
@@ -24,16 +24,49 @@ CODE_FONT_FALLBACKS = [
 
 # UI font fallback list
 UI_FONT_FALLBACKS = [
-    "Fira Sans",
-    "SF Pro Display",
+    ".AppleSystemUIFont",
+    "SF Pro Text",
     "Helvetica Neue",
     "Segoe UI",
+    "Fira Sans",
     "Arial"
 ]
 
 # Default base font sizes (match library defaults)
 DEFAULT_UI_FONT_SIZE = 12
 DEFAULT_EDITOR_FONT_SIZE = 12
+
+
+# The approved Quiet refinement palette is shared by QSS and custom painting.
+_THEME_COLORS = {
+    "dark": {
+        "background": "#202124", "sidebar": "#27282c", "chrome": "#2c2d31",
+        "text": "#e1e2e5", "muted": "#a1a4ad", "border": "#3a3c42",
+        "field": "#34363c", "accent": "#85bcb1", "selection": "#324540",
+        "on_accent": "#172b27", "hover": "#3d4046", "pressed": "#474a51",
+        "keyword": "#c5a5d6", "string": "#d4bd8b", "number": "#d5a799",
+        "error": "#ef9b9b", "warning": "#d4bd8b", "current_line": "#292b30",
+        "accent_hover": "#99cabe", "accent_pressed": "#73a99e",
+        "danger": "#b54f54", "danger_hover": "#c36065", "on_danger": "#ffffff",
+        "scrollbar": "#51545c", "disabled": "#777b84", "traffic": "#777980",
+    },
+    "light": {
+        "background": "#ffffff", "sidebar": "#f4f4f3", "chrome": "#ededec",
+        "text": "#292b30", "muted": "#686b73", "border": "#dcdedd",
+        "field": "#e9ebea", "accent": "#247b70", "selection": "#dcece7",
+        "on_accent": "#ffffff", "hover": "#dfe2e0", "pressed": "#d3d8d5",
+        "keyword": "#8754a0", "string": "#8e6529", "number": "#9b5643",
+        "error": "#b4444c", "warning": "#8e6529", "current_line": "#f4f6f5",
+        "accent_hover": "#1c6c62", "accent_pressed": "#15594f",
+        "danger": "#b4444c", "danger_hover": "#99343c", "on_danger": "#ffffff",
+        "scrollbar": "#bcc1bf", "disabled": "#929690", "traffic": "#b8babd",
+    },
+}
+
+
+def theme_colors(dark_mode: bool) -> dict[str, str]:
+    """Return a palette copy so widgets cannot change the application's theme."""
+    return _THEME_COLORS["dark" if dark_mode else "light"].copy()
 
 
 def get_resource_path(relative_path: str) -> Path:
@@ -54,15 +87,15 @@ def get_resource_path(relative_path: str) -> Path:
 # These maintain relative sizing when base UI font changes
 UI_FONT_SIZE_OFFSETS = {
     "font_size_base": 0,        # 12px - base size
-    "font_size_header": 2,      # 14px - panel headers
-    "font_size_primary": 3,     # 15px - primary button
-    "font_size_title": 4,       # 16px - title label
+    "font_size_header": 0,      # Quiet headers share the normal UI size
+    "font_size_primary": 0,
+    "font_size_title": 0,
     "font_size_icon": 4,        # 16px - icon buttons
     "font_size_add_button": 6,  # 18px - add/delete buttons
     "font_size_badge": -2,      # 10px - token badges
     "font_size_reference": -1,  # 11px - reference labels
-    "font_size_list_item": 1,   # 13px - list items
-    "font_size_input": 1,       # 13px - input fields
+    "font_size_list_item": 0,
+    "font_size_input": 0,
 }
 
 
@@ -99,6 +132,13 @@ def load_qss(theme: str = "dark", ui_font_size: int | None = None) -> str:
     for placeholder, offset in UI_FONT_SIZE_OFFSETS.items():
         scaled_size = ui_font_size + offset
         qss = qss.replace("{{" + placeholder + "}}", str(scaled_size))
+
+    for role, color in theme_colors(theme == "dark").items():
+        qss = qss.replace("{{" + role + "}}", color)
+
+    for role in ("check", "arrow"):
+        icon_path = get_resource_path(f"icons/{role}_{theme}.svg").as_posix()
+        qss = qss.replace("{{" + role + "_icon}}", icon_path)
     
     return qss
 
@@ -151,7 +191,9 @@ def get_scaled_ui_font_size(base_offset: int, ui_font_size: int | None = None) -
 
 def get_ui_font(size: int = 13) -> QFont:
     """Get the best available UI font."""
-    font_name = get_available_font(UI_FONT_FALLBACKS)
-    font = QFont(font_name)
+    if sys.platform == "darwin":
+        font = QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont)
+    else:
+        font = QFont(get_available_font(UI_FONT_FALLBACKS))
     font.setPointSize(size)
     return font

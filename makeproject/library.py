@@ -8,6 +8,8 @@ import sys
 import tempfile
 import stat
 import threading
+import shutil
+import json
 from copy import deepcopy
 import yaml
 from pathlib import Path
@@ -290,15 +292,16 @@ def _inventory(base_dir: Path, *, projects: bool = False):
         directory = Path(directory)
         children[:] = [name for name in children
                        if name not in IGNORED_TEMPLATE_DIRS
+                       and not name.startswith(".makeproject-")
                        and not (directory / name).is_symlink()]
         try:
             fingerprints.append((directory, directory.stat().st_mtime_ns))
         except OSError:
             continue
-        if directory == base_dir:
-            folders.update(name for name in children if not name.startswith("."))
+        folders.update((directory / name).relative_to(base_dir).as_posix()
+                       for name in children if not name.startswith("."))
         for filename in filenames:
-            if filename in IGNORED_TEMPLATE_FILES or filename.startswith("._"):
+            if filename in IGNORED_TEMPLATE_FILES or filename.startswith(("._", ".makeproject-")):
                 continue
             if projects and not filename.endswith(".yaml"):
                 continue
@@ -307,8 +310,9 @@ def _inventory(base_dir: Path, *, projects: bool = False):
                 continue
             rel = path.relative_to(base_dir)
             names.append((rel.with_suffix("") if projects else rel).as_posix())
-            if len(rel.parts) > 1:
-                folders.add(rel.parts[0])
+            for parent in rel.parents:
+                if parent != Path("."):
+                    folders.add(parent.as_posix())
     names.sort(key=str.casefold)
     folders = sorted(folders, key=str.casefold)
     _inventory_cache[key] = (fingerprints, names, folders)
@@ -347,9 +351,9 @@ def get_project_templates_in_folder(folder: str) -> List[str]:
     for f in folder_path.rglob("*.yaml"):
         if f.is_file():
             rel = f.relative_to(base_dir)
-            if any(part in IGNORED_TEMPLATE_DIRS for part in rel.parts[:-1]):
+            if any(part in IGNORED_TEMPLATE_DIRS or part.startswith(".makeproject-") for part in rel.parts[:-1]):
                 continue
-            if rel.name in IGNORED_TEMPLATE_FILES or rel.name.startswith("._"):
+            if rel.name in IGNORED_TEMPLATE_FILES or rel.name.startswith(("._", ".makeproject-")):
                 continue
             name = rel.with_suffix("").as_posix()
             templates.append(name)
@@ -451,8 +455,10 @@ def _cleanup_empty_project_folders(folder: Path):
 
 def rename_project_template(old_name: str, new_name: str) -> bool:
     """Rename without overwriting a different template."""
-    return _rename_path(_project_template_path_from_name(old_name),
-                        _project_template_path_from_name(new_name))
+    return _rename_with_references(
+        _project_template_path_from_name(old_name),
+        _project_template_path_from_name(new_name), "project",
+    )
 
 
 def move_project_template_to_folder(name: str, folder: str) -> str | None:
@@ -491,7 +497,12 @@ def rename_project_template_folder(old_name: str, new_name: str) -> bool:
     new_path = _contained_path(base_dir, new_name)
     if old_path is None or not old_path.is_dir():
         return False
-    return _rename_path(old_path, new_path)
+    return _rename_with_references(old_path, new_path, "project_folder")
+
+
+def move_project_template_folder(name: str, parent: str | None) -> str | None:
+    """Move a folder and its contents into an existing folder, or to the root."""
+    return _move_template_folder(get_project_templates_dir(), name, parent, "project_folder")
 
 
 def delete_project_template_folder(folder: str) -> bool:
@@ -688,9 +699,139 @@ def _rename_path(old_path: Optional[Path], new_path: Optional[Path]) -> bool:
     return True
 
 
+class TemplateRefactorError(OSError):
+    """A rename could not safely update all project template references."""
+
+
+def _rename_with_references(old_path: Optional[Path], new_path: Optional[Path], kind: str) -> bool:
+    """Stage reference changes before renaming; restore them if any step fails.
+
+    Each YAML replacement is atomic. The source rename happens last, so files
+    inside a renamed project folder are updated at their existing locations and
+    then move with it. A failed rollback retains its recovery files and reports
+    their location instead of deleting the only remaining original copies.
+    """
+    if old_path is None or new_path is None or not old_path.exists():
+        return False
+    if old_path == new_path:
+        return True
+    if new_path.exists() or new_path.is_symlink():
+        try:
+            if not old_path.samefile(new_path):
+                return False
+        except OSError:
+            return False
+    if old_path.is_dir():
+        try:
+            new_path.resolve().relative_to(old_path.resolve())
+        except ValueError:
+            pass
+        else:
+            return False
+
+    from .refactoring import rewrite_template_references, ReferenceRewriteError
+
+    project_root = get_project_templates_dir()
+    source_root = project_root if kind.startswith("project") else get_file_templates_dir()
+    old_name = old_path.relative_to(source_root).as_posix()
+    new_name = new_path.relative_to(source_root).as_posix()
+    if kind == "project":
+        old_name = Path(old_name).with_suffix("").as_posix()
+        new_name = Path(new_name).with_suffix("").as_posix()
+
+    changes = []
+    for path in _iter_project_template_files():
+        relative = path.relative_to(project_root).as_posix()
+        # Inventory entries can include file symlinks. Do not traverse an alias
+        # outside the configured library or replace a linked project document.
+        if _contained_path(project_root, relative) is None:
+            continue
+        signature = _file_signature(path)
+        original = path.read_bytes()
+        try:
+            text = original.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        try:
+            rewritten = rewrite_template_references(text, kind, old_name, new_name)
+        except ReferenceRewriteError as exc:
+            raise TemplateRefactorError(f'Cannot update references in project template "{relative}": {exc}') from exc
+        if rewritten == text:
+            continue
+        if path.is_symlink():
+            raise TemplateRefactorError(f'Cannot update references in linked project template "{relative}". Edit the original document instead.')
+        changes.append((path, signature, original, rewritten.encode("utf-8")))
+    if not changes:
+        return _rename_path(old_path, new_path)
+
+    recovery = Path(tempfile.mkdtemp(prefix=".makeproject-refactor-", dir=project_root))
+    published = []
+    cleanup = True
+    created_parents = []
+    parent = new_path.parent
+    while not parent.exists():
+        created_parents.append(parent)
+        parent = parent.parent
+    try:
+        recovery_map = []
+        for index, (path, signature, original, rewritten) in enumerate(changes):
+            backup = recovery / f"{index}.original"
+            staged = recovery / f"{index}.updated"
+            mode = stat.S_IMODE(path.stat().st_mode)
+            for target, contents in ((backup, original), (staged, rewritten)):
+                with target.open("xb") as stream:
+                    stream.write(contents)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                target.chmod(mode)
+            recovery_map.append({"path": str(path), "backup": backup.name})
+        (recovery / "recovery.json").write_text(json.dumps({
+            "source": str(old_path), "destination": str(new_path),
+            "project_templates": recovery_map,
+        }, indent=2), encoding="utf-8")
+        for path, signature, _, _ in changes:
+            if _file_signature(path) != signature:
+                raise TemplateRefactorError(f'Project template "{path.name}" changed during the rename. Please retry.')
+        try:
+            for index, (path, _, _, _) in enumerate(changes):
+                os.replace(recovery / f"{index}.updated", path)
+                published.append((path, recovery / f"{index}.original"))
+            if not _rename_path(old_path, new_path):
+                raise OSError("The source or destination changed during the rename.")
+        except BaseException as exc:
+            failures = []
+            for path, backup in reversed(published):
+                try:
+                    os.replace(backup, path)
+                except OSError as rollback_error:
+                    failures.append(f"{path}: {rollback_error}")
+            for directory in created_parents:
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+            if failures:
+                cleanup = False
+                raise TemplateRefactorError(
+                    f"The rename failed and some references could not be restored. "
+                    f"Original copies are preserved in {recovery}. " + "; ".join(failures)
+                ) from exc
+            if isinstance(exc, Exception):
+                raise TemplateRefactorError(f"The rename failed; project references were restored. {exc}") from exc
+            raise
+        return True
+    finally:
+        _invalidate_template_cache()
+        with _content_cache_lock:
+            _template_content_cache.clear()
+            _template_content_mtimes.clear()
+        if cleanup:
+            shutil.rmtree(recovery)
+
+
 def rename_file_template(old_name: str, new_name: str) -> bool:
     """Rename in place, preserving binary bytes and refusing a name collision."""
-    return _rename_path(_template_path_from_name(old_name), _template_path_from_name(new_name))
+    return _rename_with_references(_template_path_from_name(old_name), _template_path_from_name(new_name), "file")
 
 
 def delete_file_template(name: str) -> bool:
@@ -721,9 +862,9 @@ def get_file_templates_in_folder(folder: str) -> List[str]:
     for f in folder_path.rglob("*"):
         if f.is_file():
             rel = f.relative_to(base_dir)
-            if any(part in IGNORED_TEMPLATE_DIRS for part in rel.parts[:-1]):
+            if any(part in IGNORED_TEMPLATE_DIRS or part.startswith(".makeproject-") for part in rel.parts[:-1]):
                 continue
-            if rel.name in IGNORED_TEMPLATE_FILES or rel.name.startswith("._"):
+            if rel.name in IGNORED_TEMPLATE_FILES or rel.name.startswith(("._", ".makeproject-")):
                 continue
             templates.append(rel.as_posix())
     templates.sort(key=lambda x: x.lower())
@@ -745,11 +886,7 @@ def move_file_template_to_folder(name: str, folder: str) -> str | None:
     if new_path.exists():
         return None
     
-    new_path.parent.mkdir(parents=True, exist_ok=True)
-    path.rename(new_path)
-    _cleanup_empty_file_folders(path.parent)
-    _invalidate_template_cache()
-    return new_name
+    return new_name if rename_file_template(name, new_name) else None
 
 
 def move_file_template_out_of_folder(name: str) -> str | None:
@@ -765,10 +902,7 @@ def move_file_template_out_of_folder(name: str) -> str | None:
     if new_path.exists():
         return None
     
-    path.rename(new_path)
-    _cleanup_empty_file_folders(path.parent)
-    _invalidate_template_cache()
-    return template_basename
+    return template_basename if rename_file_template(name, template_basename) else None
 
 
 def _cleanup_empty_file_folders(folder: Path):
@@ -797,7 +931,46 @@ def rename_file_template_folder(old_name: str, new_name: str) -> bool:
     new_path = _contained_path(base_dir, new_name)
     if old_path is None or not old_path.is_dir():
         return False
-    return _rename_path(old_path, new_path)
+    return _rename_with_references(old_path, new_path, "folder")
+
+
+def _move_template_folder(base_dir: Path, name: str, parent: str | None, kind: str) -> str | None:
+    """Move a whole subtree without merging or replacing existing entries.
+
+    Returns the new relative path, the existing path for a same-parent move,
+    or None if the source/destination is invalid or the filesystem move fails.
+    """
+    source = _contained_path(base_dir, name)
+    destination_parent = base_dir if parent is None else _contained_path(base_dir, parent)
+    if source is None or destination_parent is None:
+        return None
+    try:
+        if not source.is_dir() or not destination_parent.is_dir():
+            return None
+        if source.is_symlink() or destination_parent.is_symlink():
+            return None
+        resolved_source = source.resolve()
+        resolved_parent = destination_parent.resolve()
+        if resolved_parent == resolved_source or resolved_source in resolved_parent.parents:
+            return None
+        destination = destination_parent / source.name
+        if destination == source:
+            return source.relative_to(base_dir).as_posix()
+        if destination.exists() or destination.is_symlink():
+            return None
+        if not _rename_with_references(source, destination, kind):
+            return None
+    except TemplateRefactorError:
+        raise
+    except (OSError, ValueError, RuntimeError):
+        return None
+    _invalidate_template_cache()
+    return destination.relative_to(base_dir).as_posix()
+
+
+def move_file_template_folder(name: str, parent: str | None) -> str | None:
+    """Move a folder and its contents into an existing folder, or to the root."""
+    return _move_template_folder(get_file_templates_dir(), name, parent, "folder")
 
 
 def delete_file_template_folder(folder: str) -> bool:

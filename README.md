@@ -6,6 +6,7 @@ MakeProject is a macOS desktop app for building project folders from YAML templa
 
 - Project templates stored as YAML files
 - File templates stored as real files you can edit with any text editor
+- Guided folder trees with connecting lines, nested folders, file counts, and consistent icons
 - **Folder templates** - insert entire groups of files with a single reference
 - **Binary file support** - use images, PDFs, and other binary files as templates
 - Token substitution across YAML and file templates
@@ -19,7 +20,7 @@ MakeProject is a macOS desktop app for building project folders from YAML templa
 - Background previews and generation with cancellation
 - **Keyboard shortcuts** - Cmd+Alt+Enter to generate, Cmd+P to search templates
 - Automatic update checks and in-app updater
-- Theme toggle
+- Quiet refinement interface with matching light/dark appearances and dialogs
 - Configurable template storage locations
 - Roadmap: https://otanan.notion.site/makeproject
 
@@ -73,6 +74,8 @@ and also appears in generated text previews.
 Suggestions appear as you type. Use **Up/Down** to choose, **Tab** or **Enter**
 to insert, and **Escape** to dismiss. **Ctrl+Space** or **Edit → Show Suggestions**
 opens the list manually. Tab otherwise keeps its usual indentation behavior.
+Once open, suggestions update in place with each keystroke, keeping the current
+selection whenever it still matches instead of closing and reopening the popup.
 
 - In Project YAML, typing `- fil` suggests keywords such as `file` and
   `file_template`, with short descriptions.
@@ -89,6 +92,29 @@ opens the list manually. Tab otherwise keeps its usual indentation behavior.
 Inserted paths preserve existing quotes and comments and receive YAML quoting
 when needed. Each accepted suggestion can be undone in one step. Suggestions
 use cached library names and do not execute templates or Python snippets.
+The popup leaves a gap below the current line, or opens above it when the screen
+has more room there, so it does not cover what you are typing.
+
+## Workspace and appearance
+
+The Quiet refinement layout keeps the project library, both source editors,
+Details, and generated previews visible together. Compact tabs switch between
+file templates and custom tokens. **Generate project** is in the top toolbar;
+save and generation feedback appears in the footer.
+
+Drag the thin dividers to resize the main columns, the two source editor areas,
+Details versus the generated preview, each resource tree versus its editor,
+and the generated file tree versus its content preview. All six splitter
+positions are remembered. The project sidebar can grow beyond 300 pixels.
+
+Open **Settings… → General → Appearance** to choose **System**, **Light**, or
+**Dark**. System follows macOS appearance changes while the app is open.
+**View → Dark Mode** switches to an explicit light or dark appearance.
+Settings and confirmation dialogs share the workspace's colors and controls.
+Appearance and font changes preview immediately; Cancel restores the previous
+settings. The Settings window opens at 1064 × 700 pixels (limited by available
+screen space) and remains resizable. Existing saved font sizes and panel
+positions are preserved.
 
 ## Project Templates (YAML)
 
@@ -185,6 +211,47 @@ Notes:
 ## File Templates
 
 File templates are real files stored on disk. You can edit them in any text editor.
+
+Both template libraries display folders as a guided tree. Connecting lines end
+at each folder's last visible child, and filenames align consistently with their
+depth. Folder counts include all descendant templates, even when collapsed or
+filtered. Search reveals matching files with their parent folders. Left/Right
+arrows collapse, expand, or navigate the hierarchy; empty folders stay visible.
+The generated-project preview uses the same icons, spacing, and branch guides.
+Opening an empty folder reveals an **Empty folder** child row. Folder toggles
+reuse existing rows, while still detecting files added or removed in Finder.
+
+Click anywhere on a folder row to expand or collapse it. Right-click a folder and
+choose **Rename**, or double-click its name/icon within 250 ms (or your system's
+double-click interval if faster). Slower pairs of clicks toggle normally;
+double-clicking the disclosure arrow, guide gutter, or count only toggles.
+Choose **New Folder** from a folder's context menu to create a subfolder,
+or right-click empty list space to
+create one at the root. Drag files or folders between folders in either library;
+drop on empty list space to move them back to the root. Folder moves preserve
+unsaved drafts and the entire nested structure. Existing names are never replaced.
+New names receive keyboard focus with the suggested text selected. **Duplicate**
+opens the copy's name for editing; Escape keeps its automatically numbered name.
+
+Renaming or moving a file template, template folder, or project template updates
+literal YAML references across the project library, including open documents and
+unsaved drafts. Comments, quoting, output filenames, and unrelated file contents
+are preserved. Folder moves update references to every descendant path. If a
+reference cannot be safely rewritten, the operation stops with an explanation;
+failed writes restore the original references. Paths computed by Python or
+tokens remain unchanged because they cannot be resolved statically.
+
+Drop files or folders from Finder into **File Templates** to copy them into the
+library. Drop on a folder to import there, on a file to use its parent folder, or
+on empty space to import at the root. Copies run in the background, leave the
+originals untouched, and use numbered names when a name already exists. Folder
+imports preserve nested and empty folders, hidden files, and permissions;
+symbolic links inside dropped folders are reported as unsupported.
+
+Select an SVG, image, or PDF to see a visual preview in the file template pane or
+generated-project preview. Use **Fit**, **+**, and **−** to adjust the view, and
+the page controls to navigate PDFs. These previews are read-only; text templates
+continue to open in the code editor. Animated images show their first frame.
 
 Default location:
 
@@ -308,7 +375,7 @@ running in that process.
 
 ## Python Settings
 
-The Settings window includes a Python Settings tab:
+The Settings window includes a Python tab:
 
 - Python interpreter path (defaults to the app's Python interpreter). A custom executable, including a virtual environment, runs snippets in a subprocess with a 10-second timeout.
 - Python Preamble: code that runs before every Python expression or block during generation, so you can define helpers or shared variables.

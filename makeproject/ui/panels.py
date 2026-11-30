@@ -5,12 +5,13 @@ Panels and controls used by the main MakeProject window.
 import sys
 import subprocess
 from pathlib import Path, PurePosixPath
+from time import monotonic
 
 from ..constants import Timing, Defaults, Dimensions
 
 from PyQt6.QtCore import (
     Qt, QSize, QPoint, QRect, pyqtSignal, QTimer, QPropertyAnimation,
-    QEasingCurve, QUrl
+    QEasingCurve, QUrl, QThreadPool, QEvent
 )
 from PyQt6.QtGui import (
     QColor, QDesktopServices, QTextCursor, QPainter,
@@ -22,15 +23,18 @@ from PyQt6.QtWidgets import (
     QTreeWidgetItem, QMessageBox, QMenu, QSplitter, QSizePolicy, QApplication, QStackedWidget
 )
 
-from ..styles import get_code_font
+from ..styles import get_code_font, theme_colors
 from .. import library
 from ..highlighter import PythonHighlighter
 from ..widgets import ToggleSwitch
 from ..template_engine import parse_template_metadata
 from .editors import CodeEditor
+from .media_preview import MediaPreview
 from .delete_confirmation_dialog import DeleteConfirmationDialog, DeleteFolderConfirmationDialog
 from .name_conflict_dialog import NameConflictDialog
 from .template_items import TemplateListItem, AddTemplateButton, FolderListItem
+from .tree_rows import EmptyFolderRow
+from .preview_tree import GuidedPreviewTree, ROLE_FILE_COUNT
 
 
 def _create_disclosure_icons():
@@ -117,16 +121,387 @@ def get_disclosure_stylesheet(dark_mode: bool = True) -> str:
 ROLE_ITEM_TYPE = Qt.ItemDataRole.UserRole  # "template", "folder", or "add_button"
 ROLE_ITEM_PATH = Qt.ItemDataRole.UserRole + 1  # Full path (e.g., "folder/template")
 ROLE_FOLDER_EXPANDED = Qt.ItemDataRole.UserRole + 2  # Folder expanded state
+ROLE_TREE_DEPTH = Qt.ItemDataRole.UserRole + 3
+ROLE_TREE_LAST_CHILD = Qt.ItemDataRole.UserRole + 4
+ROLE_TREE_ANCESTOR_CONTINUATIONS = Qt.ItemDataRole.UserRole + 5
 
 
 class _TemplateListMixin:
     """Shared filesystem drop semantics for both template lists."""
 
+    def _folder_rename_hit(self, item, position):
+        """Only the folder name/icon can begin rename; disclosure areas toggle."""
+        if item is None or item.data(ROLE_ITEM_TYPE) != "folder":
+            return False
+        row = self.template_list.itemWidget(item)
+        if not isinstance(row, FolderListItem) or row._editable:
+            return False
+        local = row.mapFrom(self.template_list.viewport(), position)
+        return row.name_label.geometry().contains(local) or row.folder_icon.geometry().contains(local)
+
+    def _remember_folder_press(self, event):
+        self._folder_rename_press = None
+        self._folder_double_click_release = False
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        position = event.position().toPoint()
+        item = self.template_list.itemAt(position)
+        if self._folder_rename_hit(item, position):
+            self._folder_rename_press = (item.data(ROLE_ITEM_PATH), monotonic(), position)
+
+    def _handle_folder_double_click(self, event):
+        position = event.position().toPoint()
+        item = self.template_list.itemAt(position)
+        if (event.button() != Qt.MouseButton.LeftButton or item is None
+                or item.data(ROLE_ITEM_TYPE) != "folder"):
+            return False
+        folder = item.data(ROLE_ITEM_PATH)
+        previous = getattr(self, "_folder_rename_press", None)
+        self._folder_rename_press = None
+        self._folder_double_click_release = True
+        self._drag_start_pos = None
+        self._drag_source_name = None
+        interval = min(Timing.FOLDER_RENAME_DOUBLE_CLICK_MS, QApplication.doubleClickInterval())
+        deliberate = False
+        if previous is not None and self._folder_rename_hit(item, position):
+            path, pressed_at, pressed_position = previous
+            elapsed_ms = (monotonic() - pressed_at) * 1000
+            distance = (position - pressed_position).manhattanLength()
+            deliberate = (
+                path == folder
+                and 0 <= elapsed_ms <= interval
+                and distance <= QApplication.styleHints().mouseDoubleClickDistance()
+            )
+        if deliberate:
+            self._click_timer.stop()
+            self._pending_click_name = None
+            self._start_rename_folder(folder)
+        else:
+            # Qt may classify two ordinary toggles as a double-click when the
+            # system interval is longer. Treat its second press as a click,
+            # then consume the release so the view cannot toggle it twice.
+            self._finalize_pending_click()
+            # A pending toggle can refresh the inventory and replace every row,
+            # or hide this folder by collapsing its parent. Reacquire by path.
+            item = self._tree_items.get(("folder", folder))
+            if item is not None and not item.isHidden():
+                self.template_list.setCurrentItem(item)
+                self._on_item_clicked(item)
+        return True
+
+    def _capture_name_edit_state(self):
+        """Retain active name edits through a structural library refresh."""
+        states = {}
+        for index in range(self.template_list.count()):
+            item = self.template_list.item(index)
+            widget = self.template_list.itemWidget(item)
+            field = getattr(widget, "name_edit", None)
+            if field is not None:
+                key = (item.data(ROLE_ITEM_TYPE), item.data(ROLE_ITEM_PATH))
+                states[key] = (
+                    field.text(), field.cursorPosition(), field.selectionStart(),
+                    len(field.selectedText().encode("utf-16-le")) // 2,
+                    field.hasFocus() or field._initial_focus_pending,
+                )
+        self._name_edit_states = states
+
+    def _focus_name_row(self, widget, kind, path):
+        previous = getattr(self, "_name_edit_states", {}).get((kind, path))
+        if previous is None:
+            widget.focus_edit()
+            return
+        text, cursor, selection_start, selection_length, restore_focus = previous
+        field = widget.name_edit
+        field.setText(text)
+        field.setCursorPosition(cursor)
+        if selection_start >= 0:
+            if cursor == selection_start:
+                field.setSelection(selection_start + selection_length, -selection_length)
+            else:
+                field.setSelection(selection_start, selection_length)
+        if restore_focus:
+            field.request_initial_focus(select_all=False)
+
+    def set_dark_mode(self, dark_mode: bool):
+        self._list_dark_mode = dark_mode
+        for index in range(self.template_list.count()):
+            item = self.template_list.item(index)
+            widget = self.template_list.itemWidget(item)
+            if isinstance(widget, (TemplateListItem, FolderListItem, EmptyFolderRow, AddTemplateButton)):
+                widget.set_dark_mode(dark_mode)
+                item.setSizeHint(widget.sizeHint())
+        if hasattr(self, "editor"):
+            self.editor.set_dark_mode(dark_mode)
+        if hasattr(self, "media_preview"):
+            self.media_preview.set_dark_mode(dark_mode)
+
+    @staticmethod
+    def _parent_folders(path):
+        parent = PurePosixPath(path).parent
+        while parent != PurePosixPath("."):
+            yield parent.as_posix()
+            parent = parent.parent
+
+    def _expand_folder_ancestors(self, folder):
+        for path in (folder, *self._parent_folders(folder)):
+            self._folder_expanded[path] = True
+
+    def _remap_folder_states(self, old_name, new_name):
+        for folder in list(self._folder_expanded):
+            if folder == old_name or folder.startswith(old_name + "/"):
+                value = self._folder_expanded.pop(folder)
+                if new_name is not None:
+                    self._folder_expanded[new_name + folder[len(old_name):]] = value
+
+    def _capture_new_template_name(self):
+        for index in range(self.template_list.count()):
+            item = self.template_list.item(index)
+            widget = self.template_list.itemWidget(item)
+            if item.data(ROLE_ITEM_PATH) == "" and isinstance(widget, TemplateListItem) and widget.name_edit:
+                self._draft_name_seed = widget.name_edit.text()
+                return
+
+    def _decorate_tree_row(self, item, depth, ancestor_continuations, last_child):
+        item.setData(ROLE_TREE_DEPTH, depth)
+        item.setData(ROLE_TREE_LAST_CHILD, last_child)
+        item.setData(ROLE_TREE_ANCESTOR_CONTINUATIONS, ancestor_continuations)
+        widget = self.template_list.itemWidget(item)
+        widget.set_tree_position(depth, ancestor_continuations=ancestor_continuations, last_child=last_child)
+        widget.set_dark_mode(self._list_dark_mode)
+        item.setSizeHint(widget.sizeHint())
+        path = item.data(ROLE_ITEM_PATH)
+        if path:
+            item.setToolTip(path)
+
+    def _append_tree_item(self, item):
+        """Append during a full refresh, or insert a newly revealed branch in place."""
+        insertion = getattr(self, "_tree_insertion_row", None)
+        if insertion is None:
+            self.template_list.addItem(item)
+        else:
+            self.template_list.insertItem(insertion, item)
+            self._tree_insertion_row += 1
+        self._tree_items[(item.data(ROLE_ITEM_TYPE), item.data(ROLE_ITEM_PATH))] = item
+
+    def _append_empty_folder_row(self, folder):
+        item = QListWidgetItem()
+        item.setData(ROLE_ITEM_TYPE, "empty")
+        item.setData(ROLE_ITEM_PATH, folder)
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable & ~Qt.ItemFlag.ItemIsEnabled)
+        self._append_tree_item(item)
+        self.template_list.setItemWidget(item, EmptyFolderRow())
+        return item
+
+    def _append_folder_row(self, folder, expanded, file_count):
+        editing = folder == self._renaming_folder
+        widget = FolderListItem(folder, editable=editing, placeholder="Folder name...", expanded=expanded)
+        display_name = self._get_folder_display_name(folder)
+        if editing:
+            widget.name_edit.setText(display_name)
+            widget.name_edited.connect(self._on_folder_rename_confirmed)
+            widget.name_canceled.connect(self._on_folder_rename_canceled)
+            self._focus_name_row(widget, "folder", folder)
+        else:
+            widget.name_label.setText(display_name)
+            widget.delete_clicked.connect(self._delete_folder)
+            widget.toggled.connect(self._on_folder_toggled)
+        widget.set_file_count(file_count)
+        item = QListWidgetItem()
+        item.setData(ROLE_ITEM_TYPE, "folder")
+        item.setData(ROLE_ITEM_PATH, folder)
+        item.setData(ROLE_FOLDER_EXPANDED, expanded)
+        item.setSizeHint(widget.sizeHint())
+        self._append_tree_item(item)
+        self.template_list.setItemWidget(item, widget)
+        return item
+
+    def _append_new_template_row(self):
+        is_project = isinstance(self, ProjectTemplatesPanel)
+        widget = TemplateListItem(
+            "", editable=True,
+            placeholder="Template name..." if is_project else "filename.ext",
+            auto_confirm_on_focus_out=not is_project,
+        )
+        widget.name_edited.connect(self._on_new_name_confirmed)
+        widget.name_canceled.connect(self._on_new_name_canceled)
+        widget.name_edit.setText(getattr(self, "_draft_name_seed", ""))
+        item = QListWidgetItem()
+        item.setData(ROLE_ITEM_TYPE, "template")
+        item.setData(ROLE_ITEM_PATH, "")
+        item.setSizeHint(widget.sizeHint())
+        self._append_tree_item(item)
+        self.template_list.setItemWidget(item, widget)
+        self.template_list.setCurrentItem(item)
+        self._focus_name_row(widget, "template", "")
+        return item
+
+    def _populate_template_tree(self, template_names, folders, unsaved_names):
+        """Render a true hierarchy while retaining the list's editing/drop APIs."""
+        self._tree_inventory = (list(template_names), list(folders))
+        if not hasattr(self, "_list_dark_mode"):
+            self._list_dark_mode = bool(library.get_preference("dark_mode", True))
+        all_folders = set(folders)
+        counts = {}
+        for name in template_names:
+            for folder in self._parent_folders(name):
+                all_folders.add(folder)
+                counts[folder] = counts.get(folder, 0) + 1
+        for folder in tuple(all_folders):
+            all_folders.update(self._parent_folders(folder))
+        visible_names = [name for name in template_names if self._search_filter in name.lower()]
+        if self._search_filter:
+            visible_folders = {parent for name in visible_names for parent in self._parent_folders(name)}
+        else:
+            visible_folders = all_folders.copy()
+        # An active name entry must remain visible while the list refreshes.
+        for folder in (self._renaming_folder, self._new_template_folder if self._editing_new else None):
+            if folder:
+                visible_folders.add(folder)
+                visible_folders.update(self._parent_folders(folder))
+        if self._renaming_template and self._renaming_template in template_names:
+            if self._renaming_template not in visible_names:
+                visible_names.append(self._renaming_template)
+            visible_folders.update(self._parent_folders(self._renaming_template))
+        children = {}
+        for folder in sorted(visible_folders, key=str.casefold):
+            parent = PurePosixPath(folder).parent.as_posix()
+            children.setdefault("" if parent == "." else parent, []).append(("folder", folder))
+        for name in sorted(visible_names, key=str.casefold):
+            parent = self._get_template_folder(name) or ""
+            children.setdefault(parent, []).append(("template", name))
+        if self._editing_new:
+            children.setdefault(self._new_template_folder or "", []).append(("new", ""))
+        elif isinstance(self, ProjectTemplatesPanel) and self._current_template is None and self._has_unsaved_changes:
+            children.setdefault("", []).append(("draft", "untitled project"))
+
+        self._tree_children = children
+        self._tree_counts = counts
+        self._tree_unsaved_names = unsaved_names
+        self._tree_items = {}
+        self._tree_populated_folders = set()
+        self._tree_insertion_row = None
+        self._append_tree_children("", 0, ())
+
+    def _append_tree_children(self, parent, depth, continuations):
+        self._tree_populated_folders.add(parent)
+        entries = self._tree_children.get(parent, ())
+        if not entries and parent:
+            item = self._append_empty_folder_row(parent)
+            self._decorate_tree_row(item, depth, continuations, True)
+            return
+        for index, (kind, path) in enumerate(entries):
+            last_child = index == len(entries) - 1
+            if kind == "folder":
+                expanded = bool(self._search_filter) or self._folder_expanded.get(path, True)
+                item = self._append_folder_row(path, expanded, self._tree_counts.get(path, 0))
+            elif kind == "new":
+                item = self._append_new_template_row()
+            elif kind == "draft":
+                widget = TemplateListItem("untitled project", auto_confirm_on_focus_out=False)
+                widget.set_unsaved(True)
+                widget.rename_requested.connect(self._start_draft_naming)
+                item = QListWidgetItem()
+                item.setData(ROLE_ITEM_TYPE, "template")
+                item.setData(ROLE_ITEM_PATH, path)
+                self._append_tree_item(item)
+                self.template_list.setItemWidget(item, widget)
+                self.template_list.setCurrentItem(item)
+            else:
+                self._add_template_item(path, self._tree_unsaved_names)
+                item = self._tree_items[("template", path)]
+            self._decorate_tree_row(item, depth, continuations, last_child)
+            if kind == "folder" and expanded:
+                child_continuations = continuations + (not last_child,) if depth else ()
+                self._append_tree_children(path, depth + 1, child_continuations)
+
+    def _toggle_tree_folder(self, folder, expanded):
+        """Change just one branch without rebuilding rows, editors, or the inventory."""
+        is_project = isinstance(self, ProjectTemplatesPanel)
+        base = library.get_project_templates_dir() if is_project else library.get_file_templates_dir()
+        # The library cache only stats directories when unchanged. A Finder edit
+        # invalidates it and rebuilds the UI once, rather than on every toggle.
+        if library._inventory(base, projects=is_project) != getattr(self, "_tree_inventory", None):
+            self.refresh_list(immediate=True)
+            self._select_item_by_path(folder)
+            return
+        item = getattr(self, "_tree_items", {}).get(("folder", folder))
+        if item is None:
+            self.refresh_list(immediate=True)
+            self._select_item_by_path(folder)
+            return
+        # Search keeps every matching path visible, without changing saved state.
+        shown_expanded = bool(self._search_filter) or expanded
+        depth = item.data(ROLE_TREE_DEPTH)
+        scroll_position = self.template_list.verticalScrollBar().value()
+        refreshing = self._refreshing
+        self._refreshing = True
+        self.template_list.setUpdatesEnabled(False)
+        try:
+            item.setData(ROLE_FOLDER_EXPANDED, shown_expanded)
+            self.template_list.itemWidget(item).set_expanded(shown_expanded)
+            if shown_expanded and folder not in self._tree_populated_folders:
+                continuations = tuple(item.data(ROLE_TREE_ANCESTOR_CONTINUATIONS))
+                if depth:
+                    continuations += (not item.data(ROLE_TREE_LAST_CHILD),)
+                self._tree_insertion_row = self.template_list.row(item) + 1
+                self._append_tree_children(folder, depth + 1, continuations)
+            visible_at_depth = {depth: shown_expanded}
+            for index in range(self.template_list.row(item) + 1, self.template_list.count()):
+                child = self.template_list.item(index)
+                child_depth = child.data(ROLE_TREE_DEPTH)
+                if child_depth is None or child_depth <= depth:
+                    break
+                visible = visible_at_depth.get(child_depth - 1, False)
+                child.setHidden(not visible)
+                if child.data(ROLE_ITEM_TYPE) == "folder":
+                    visible_at_depth[child_depth] = visible and bool(child.data(ROLE_FOLDER_EXPANDED))
+            self.template_list.setCurrentItem(item)
+            self.template_list.verticalScrollBar().setValue(scroll_position)
+        finally:
+            self._tree_insertion_row = None
+            self._refreshing = refreshing
+            self.template_list.setUpdatesEnabled(True)
+
+    def _navigate_visible_row(self, direction):
+        row = self.template_list.currentRow()
+        index = row + direction if row >= 0 else (0 if direction > 0 else self.template_list.count() - 1)
+        while 0 <= index < self.template_list.count():
+            item = self.template_list.item(index)
+            if not item.isHidden() and item.flags() & Qt.ItemFlag.ItemIsSelectable:
+                self.template_list.setCurrentItem(item)
+                return
+            index += direction
+
+    def _handle_tree_navigation(self, key):
+        """Match tree-style Left/Right behavior without disturbing Up/Down."""
+        item = self.template_list.currentItem()
+        if item is None or key not in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            return False
+        path = item.data(ROLE_ITEM_PATH)
+        is_folder = item.data(ROLE_ITEM_TYPE) == "folder"
+        expanded = bool(item.data(ROLE_FOLDER_EXPANDED))
+        if key == Qt.Key.Key_Left:
+            if is_folder and expanded and not self._search_filter:
+                self._on_folder_toggled(path, False)
+            elif path and "/" in path:
+                self._select_item_by_path(self._get_template_folder(path))
+            return True
+        if is_folder:
+            if not expanded:
+                self._on_folder_toggled(path, True)
+            else:
+                child = self.template_list.item(self.template_list.row(item) + 1)
+                if (child is not None and not child.isHidden()
+                        and child.flags() & Qt.ItemFlag.ItemIsSelectable
+                        and (child.data(ROLE_TREE_DEPTH) or 0) > (item.data(ROLE_TREE_DEPTH) or 0)):
+                    self.template_list.setCurrentItem(child)
+        return True
+
     def _drop_folder(self, item):
         if item is None or item.data(ROLE_ITEM_TYPE) == "add_button":
             return None
         path = item.data(ROLE_ITEM_PATH)
-        if item.data(ROLE_ITEM_TYPE) == "folder":
+        if item.data(ROLE_ITEM_TYPE) in ("folder", "empty"):
             return path
         return self._get_template_folder(path) if path else None
 
@@ -143,19 +518,98 @@ class _TemplateListMixin:
         folder = self._drop_folder(target)
         if folder == self._get_template_folder(source_name):
             return
-        if self._move_template(source_name, folder):
+        is_folder = bytes(event.mimeData().data(self._template_mime + "-kind")) == b"folder"
+        if is_folder and folder and (folder == source_name or folder.startswith(source_name + "/")):
+            return
+        move = self._move_folder if is_folder else self._move_template
+        if move(source_name, folder):
             event.setDropAction(Qt.DropAction.MoveAction)
             event.accept()
 
+    def _move_folder(self, source_name, folder):
+        is_project = isinstance(self, ProjectTemplatesPanel)
+        kind = "project_folder" if is_project else "folder"
+        destination = f"{folder}/{PurePosixPath(source_name).name}" if folder else PurePosixPath(source_name).name
+        if not self._prepare_reference_refactor(kind, source_name, destination):
+            return False
+        move = library.move_project_template_folder if is_project else library.move_file_template_folder
+        list_names = library.get_project_templates_in_folder if is_project else library.get_file_templates_in_folder
+        drafts = self._draft_store if is_project else self._drafts
+        names = set(list_names(source_name))
+        names.update(name for name in drafts if name.startswith(source_name + "/"))
+        try:
+            new_name = move(source_name, folder)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Unable to move folder", str(exc))
+            return False
+        if not new_name:
+            QMessageBox.warning(self, "Unable to move folder", "That destination already contains this name or is inside the folder being moved.")
+            return False
+        if new_name == source_name:
+            return False
+        self._remap_folder_states(source_name, new_name)
+        for name in sorted(names):
+            self._remap_template_state(name, new_name + name[len(source_name):])
+        self._notify_reference_refactor(kind, source_name, new_name)
+        if folder:
+            self._expand_folder_ancestors(folder)
+        self._save_folder_states()
+        self.refresh_list(immediate=True)
+        self._select_item_by_path(new_name)
+        if not is_project:
+            self.templates_changed.emit()
+        return True
+
+    def _create_new_folder(self, parent=None):
+        """Create a unique folder at the root or inside the context-menu folder."""
+        is_project = isinstance(self, ProjectTemplatesPanel)
+        base = library.get_project_templates_dir() if is_project else library.get_file_templates_dir()
+        create = library.create_project_template_folder if is_project else library.create_file_template_folder
+        folder_name = f"{parent}/New Folder" if parent else "New Folder"
+        seed = folder_name
+        index = 2
+        while (base / folder_name).exists() or (base / folder_name).is_symlink():
+            folder_name = f"{seed} ({index})"
+            index += 1
+        try:
+            created = create(folder_name)
+        except OSError as exc:
+            QMessageBox.warning(self, "Unable to create folder", str(exc))
+            return
+        if not created:
+            QMessageBox.warning(self, "Unable to create folder", "The destination is no longer available.")
+            return
+        self._expand_folder_ancestors(folder_name)
+        self._save_folder_states()
+        self._renaming_folder = folder_name
+        self.refresh_list(immediate=True)
+        self._select_item_by_path(folder_name)
+        if not is_project:
+            self.templates_changed.emit()
+
+    def _show_root_context_menu(self, pos):
+        menu = QMenu(self)
+        new_template = menu.addAction("New Template")
+        new_folder = menu.addAction("New Folder")
+        action = menu.exec(self.template_list.viewport().mapToGlobal(pos))
+        if action == new_template:
+            self._create_new_template()
+        elif action == new_folder:
+            self._create_new_folder()
+
     def _move_template(self, source_name, folder):
         is_project = isinstance(self, ProjectTemplatesPanel)
+        kind = "project" if is_project else "file"
+        destination = f"{folder}/{PurePosixPath(source_name).name}" if folder else PurePosixPath(source_name).name
+        if not self._prepare_reference_refactor(kind, source_name, destination):
+            return False
         move_into = (library.move_project_template_to_folder if is_project
                      else library.move_file_template_to_folder)
         move_out = (library.move_project_template_out_of_folder if is_project
                     else library.move_file_template_out_of_folder)
         try:
             new_name = move_into(source_name, folder) if folder else move_out(source_name)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Unable to move template", str(exc))
             return False
         if not new_name:
@@ -165,13 +619,40 @@ class _TemplateListMixin:
             )
             return False
         self._remap_template_state(source_name, new_name)
+        self._notify_reference_refactor(kind, source_name, new_name)
         if folder:
-            self._folder_expanded[folder.split("/")[0]] = True
+            self._expand_folder_ancestors(folder)
         self.refresh_list(immediate=True)
         self._select_item_by_path(new_name)
         if not is_project:
             self.templates_changed.emit()
         return True
+
+    def _prepare_reference_refactor(self, kind, old_name, new_name):
+        """Check unsaved YAML before changing files, so drafts cannot lag behind."""
+        from ..refactoring import rewrite_template_references
+        try:
+            validate = getattr(self.window(), "_validate_reference_refactor", None)
+            if validate is not None:
+                validate(kind, old_name, new_name)
+            elif isinstance(self, ProjectTemplatesPanel):
+                for text in self._draft_store.values():
+                    rewrite_template_references(text, kind, old_name, new_name)
+            return True
+        except ValueError as exc:
+            QMessageBox.warning(self, "Unable to update template references", str(exc))
+            return False
+
+    def _notify_reference_refactor(self, kind, old_name, new_name):
+        if old_name == new_name:
+            return
+        if (isinstance(self, ProjectTemplatesPanel)
+                and not hasattr(self.window(), "_validate_reference_refactor")):
+            from ..refactoring import rewrite_template_references
+            for name, text in list(self._draft_store.items()):
+                self._draft_store[name] = rewrite_template_references(text, kind, old_name, new_name)
+            self._original_content = rewrite_template_references(self._original_content, kind, old_name, new_name)
+        self.references_changed.emit(kind, old_name, new_name)
 
     def _remap_template_state(self, old_name, new_name):
         is_project = isinstance(self, ProjectTemplatesPanel)
@@ -181,7 +662,7 @@ class _TemplateListMixin:
         if self._current_template == old_name:
             self._current_template = new_name
             if not is_project:
-                self.reference_label.setText(f"Reference: template: {new_name}")
+                self._set_template_reference(new_name)
                 self.editor.set_filename(new_name)
         if is_project:
             self.template_renamed.emit(old_name, new_name)
@@ -193,15 +674,20 @@ class _TemplateListMixin:
         self._clear_drag_hover()
         self._drag_hover_key = key
         folder = self._drop_folder(target_item)
-        if folder == self._get_template_folder(self._drag_source_name or ""):
+        if self._drag_source_name and folder == self._get_template_folder(self._drag_source_name):
+            return
+        if (getattr(self, "_drag_source_kind", None) == "folder" and folder
+                and (folder == self._drag_source_name or folder.startswith(self._drag_source_name + "/"))):
             return
         if target_item is not None:
             widget = self.template_list.itemWidget(target_item)
             if widget:
                 self._drag_hover_item = target_item
-                widget.setStyleSheet("background-color: rgba(26, 188, 157, 0.3); border-radius: 4px;")
+                color = theme_colors(self._list_dark_mode)["selection"]
+                widget.setStyleSheet(f"background-color: {color}; border-radius: 4px;")
         else:
-            self.template_list.viewport().setStyleSheet("background-color: rgba(26, 188, 157, 0.08);")
+            color = theme_colors(self._list_dark_mode)["selection"]
+            self.template_list.viewport().setStyleSheet(f"background-color: {color};")
 
     def _clear_drag_hover(self):
         self._drag_hover_key = None
@@ -261,6 +747,8 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
     template_delete_requested = pyqtSignal(str)
     show_in_finder_requested = pyqtSignal(str)
 
+    references_changed = pyqtSignal(str, str, str)
+
     def __init__(self, parent=None, draft_store=None):
         super().__init__(parent)
         self.setObjectName("projectTemplatesPanel")
@@ -313,7 +801,7 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(8)
 
-        header = QLabel("PROJECT TEMPLATES")
+        header = QLabel("Project templates")
         header.setProperty("class", "panelHeader")
         header.setToolTip("Saved project template configurations")
         layout.addWidget(header)
@@ -392,9 +880,12 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
         self._refreshing = True
         self._clear_drag_hover()
         scroll_position = self.template_list.verticalScrollBar().value()
+        selected = self.template_list.currentItem()
+        selected_folder = selected.data(ROLE_ITEM_PATH) if selected and selected.data(ROLE_ITEM_TYPE) == "folder" else None
         self.template_list.setUpdatesEnabled(False)
         if self._editing_new:
             self._capture_new_template_name()
+        self._capture_name_edit_state()
         self.template_list.clear()
         
         templates = library.list_project_templates()
@@ -402,137 +893,11 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
         unsaved_names = set(self._draft_store.keys())
         if self._has_unsaved_changes and self._current_template:
             unsaved_names.add(self._current_template)
-
-        # Apply search filter if active
-        if self._search_filter:
-            # Filter templates by name (case-insensitive substring match)
-            templates = [t for t in templates if self._search_filter in t.lower()]
-
-            # Filter folders to only show those containing matching templates
-            folders_with_matches = set()
-            for t in templates:
-                # Check if template is in a folder
-                if '/' in t:
-                    folder = t.split('/')[0]
-                    folders_with_matches.add(folder)
-            folders = [f for f in folders if f in folders_with_matches]
-
-        # Track which templates are in folders
-        templates_in_folders = set()
-        for folder in folders:
-            for t in templates:
-                if t.startswith(f"{folder}/"):
-                    templates_in_folders.add(t)
-
-        # Add folders first
-        for folder in folders:
-            if folder == self._renaming_folder:
-                item = QListWidgetItem()
-                widget = FolderListItem(
-                    folder,
-                    editable=True,
-                    placeholder="Folder name...",
-                    expanded=self._folder_expanded.get(folder, True),
-                )
-                widget.name_edited.connect(self._on_folder_rename_confirmed)
-                widget.name_canceled.connect(self._on_folder_rename_canceled)
-                widget.name_edit.setText(folder)
-                item.setData(ROLE_ITEM_TYPE, "folder")
-                item.setData(ROLE_ITEM_PATH, folder)
-                item.setSizeHint(widget.sizeHint())
-                self.template_list.addItem(item)
-                self.template_list.setItemWidget(item, widget)
-                QTimer.singleShot(50, widget.focus_edit)
-            else:
-                expanded = self._folder_expanded.get(folder, True)
-                item = QListWidgetItem()
-                widget = FolderListItem(
-                    folder,
-                    expanded=expanded,
-                )
-                widget.rename_requested.connect(self._start_rename_folder)
-                widget.delete_clicked.connect(self._delete_folder)
-                widget.toggled.connect(self._on_folder_toggled)
-                item.setData(ROLE_ITEM_TYPE, "folder")
-                item.setData(ROLE_ITEM_PATH, folder)
-                item.setSizeHint(widget.sizeHint())
-                self.template_list.addItem(item)
-                self.template_list.setItemWidget(item, widget)
-
-            # Add templates inside folder if expanded
-            if self._search_filter or self._folder_expanded.get(folder, True):
-                folder_templates = [t for t in templates if t.startswith(f"{folder}/")]
-                for name in folder_templates:
-                    self._add_template_item(name, unsaved_names, indent=True)
-                
-                # Add new template input inside this folder if creating here
-                if self._editing_new and self._new_template_folder == folder:
-                    item = QListWidgetItem()
-                    widget = TemplateListItem(
-                        "",
-                        editable=True,
-                        placeholder="Template name...",
-                        auto_confirm_on_focus_out=False,
-                    )
-                    widget.name_edited.connect(self._on_new_name_confirmed)
-                    widget.name_canceled.connect(self._on_new_name_canceled)
-                    if self._draft_name_seed:
-                        widget.name_edit.setText(self._draft_name_seed)
-                    item.setData(ROLE_ITEM_TYPE, "template")
-                    item.setData(ROLE_ITEM_PATH, "")
-                    item.setSizeHint(widget.sizeHint())
-                    # Add indentation for folder context
-                    layout = widget.layout()
-                    if layout:
-                        margins = layout.contentsMargins()
-                        layout.setContentsMargins(margins.left() + 20, margins.top(), margins.right(), margins.bottom())
-                    self.template_list.addItem(item)
-                    self.template_list.setItemWidget(item, widget)
-                    self.template_list.setCurrentItem(item)
-                    QTimer.singleShot(50, widget.focus_edit)
-
-        # Add templates at root level (not in any folder)
-        for name in templates:
-            if name not in templates_in_folders:
-                self._add_template_item(name, unsaved_names, indent=False)
-
-        # Handle editing new template (only at root level)
-        if self._editing_new and not self._new_template_folder:
-            item = QListWidgetItem()
-            widget = TemplateListItem(
-                "",
-                editable=True,
-                placeholder="Template name...",
-                auto_confirm_on_focus_out=False,
-            )
-            widget.name_edited.connect(self._on_new_name_confirmed)
-            widget.name_canceled.connect(self._on_new_name_canceled)
-            if self._draft_name_seed:
-                widget.name_edit.setText(self._draft_name_seed)
-            item.setData(ROLE_ITEM_TYPE, "template")
-            item.setData(ROLE_ITEM_PATH, "")
-            item.setSizeHint(widget.sizeHint())
-            self.template_list.addItem(item)
-            self.template_list.setItemWidget(item, widget)
-            self.template_list.setCurrentItem(item)
-            QTimer.singleShot(50, widget.focus_edit)
-        elif self._current_template is None and self._has_unsaved_changes:
-            item = QListWidgetItem()
-            widget = TemplateListItem(
-                "untitled project",
-                auto_confirm_on_focus_out=False,
-            )
-            widget.set_unsaved(True)
-            widget.rename_requested.connect(self._start_draft_naming)
-            item.setData(ROLE_ITEM_TYPE, "template")
-            item.setData(ROLE_ITEM_PATH, "untitled project")
-            item.setSizeHint(widget.sizeHint())
-            self.template_list.addItem(item)
-            self.template_list.setItemWidget(item, widget)
-            self.template_list.setCurrentItem(item)
+        self._populate_template_tree(templates, folders, unsaved_names)
 
         add_item = QListWidgetItem()
         add_widget = AddTemplateButton()
+        add_widget.set_dark_mode(self._list_dark_mode)
         add_widget.clicked.connect(self._create_new_template)
         add_widget.folder_clicked.connect(self._create_new_folder)
         add_item.setData(ROLE_ITEM_TYPE, "add_button")
@@ -545,22 +910,14 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
         self.template_list.addItem(add_item)
         self.template_list.setItemWidget(add_item, add_widget)
 
+        if selected_folder and not (self._editing_new or self._renaming_folder or self._renaming_template):
+            self._select_item_by_path(selected_folder)
         self.template_list.verticalScrollBar().setValue(scroll_position)
         self.template_list.setUpdatesEnabled(True)
         self._refreshing = False
         if self._refresh_pending:
             self._refresh_pending = False
             QTimer.singleShot(0, self._execute_refresh)
-
-    def _create_new_folder(self):
-        """Create a new folder and show rename input."""
-        folder_name = self._generate_unique_folder_name("New Folder")
-        library.create_project_template_folder(folder_name)
-        self._folder_expanded[folder_name] = True
-        self._renaming_folder = folder_name
-        self.refresh_list()
-        self._select_item_by_path(folder_name)
-        self.template_list.setFocus()
 
     def _add_template_item(self, name: str, unsaved_names: set, indent: bool = False):
         """Add a template item to the list."""
@@ -578,15 +935,13 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
             )
             widget.name_canceled.connect(lambda old: self._on_rename_canceled(name))
             widget.name_edit.setText(display_name)
-            if indent:
-                widget.setContentsMargins(Dimensions.LIST_ITEM_INDENT, 0, 0, 0)
             item.setData(ROLE_ITEM_TYPE, "template")
             item.setData(ROLE_ITEM_PATH, name)
             item.setSizeHint(widget.sizeHint())
-            self.template_list.addItem(item)
+            self._append_tree_item(item)
             self.template_list.setItemWidget(item, widget)
             self.template_list.setCurrentItem(item)
-            QTimer.singleShot(50, widget.focus_edit)
+            self._focus_name_row(widget, "template", name)
         else:
             item = QListWidgetItem()
             widget = TemplateListItem(
@@ -598,16 +953,10 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
             widget.delete_clicked.connect(lambda n=name: self._delete_template(n))
             if name in unsaved_names:
                 widget.set_unsaved(True)
-            if indent:
-                # Add left margin for indentation
-                layout = widget.layout()
-                if layout:
-                    margins = layout.contentsMargins()
-                    layout.setContentsMargins(Dimensions.LIST_ITEM_INDENT, margins.top(), margins.right(), margins.bottom())
             item.setData(ROLE_ITEM_TYPE, "template")
             item.setData(ROLE_ITEM_PATH, name)
             item.setSizeHint(widget.sizeHint())
-            self.template_list.addItem(item)
+            self._append_tree_item(item)
             self.template_list.setItemWidget(item, widget)
 
             if name == self._current_template:
@@ -623,9 +972,8 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
     def _on_folder_toggled(self, folder: str, expanded: bool):
         """Handle folder expand/collapse."""
         self._folder_expanded[folder] = expanded
+        self._toggle_tree_folder(folder, expanded)
         self._save_folder_states()
-        self.refresh_list(immediate=True)
-        self._select_item_by_path(folder)
 
     def _select_item_by_path(self, path: str):
         """Select an item in the list by its path."""
@@ -657,19 +1005,25 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
 
     def _on_folder_rename_confirmed(self, old_name: str, new_name: str):
         self._renaming_folder = None
+        if new_name:
+            new_name = (PurePosixPath(old_name).parent / new_name).as_posix()
         if old_name != new_name and new_name:
+            if not self._prepare_reference_refactor("project_folder", old_name, new_name):
+                self.refresh_list()
+                return
             names = set(library.get_project_templates_in_folder(old_name))
             names.update(name for name in self._draft_store if name.startswith(f"{old_name}/"))
             try:
                 renamed = library.rename_project_template_folder(old_name, new_name)
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 QMessageBox.warning(self, "Unable to rename folder", str(exc))
-                renamed = False
+                self.refresh_list()
+                return
             if renamed:
-                if old_name in self._folder_expanded:
-                    self._folder_expanded[new_name] = self._folder_expanded.pop(old_name)
+                self._remap_folder_states(old_name, new_name)
                 for name in names:
                     self._remap_template_state(name, new_name + name[len(old_name):])
+                self._notify_reference_refactor("project_folder", old_name, new_name)
                 self._save_folder_states()
             else:
                 QMessageBox.warning(self, "Unable to rename folder", "That name already exists or is invalid.")
@@ -694,7 +1048,7 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
         for name in list(self._draft_store):
             if name.startswith(f"{folder}/"):
                 self._draft_store.pop(name, None)
-        self._folder_expanded.pop(folder, None)
+        self._remap_folder_states(folder, None)
         self._save_folder_states()
 
         # Clear current template if it was in the deleted folder
@@ -734,21 +1088,11 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
 
             # Arrow keys to navigate template list
             elif key == Qt.Key.Key_Down:
-                if self.template_list.count() > 0:
-                    current_row = self.template_list.currentRow()
-                    if current_row < 0:
-                        self.template_list.setCurrentRow(0)
-                    elif current_row < self.template_list.count() - 1:
-                        self.template_list.setCurrentRow(current_row + 1)
+                self._navigate_visible_row(1)
                 return True
 
             elif key == Qt.Key.Key_Up:
-                if self.template_list.count() > 0:
-                    current_row = self.template_list.currentRow()
-                    if current_row < 0:
-                        self.template_list.setCurrentRow(0)
-                    elif current_row > 0:
-                        self.template_list.setCurrentRow(current_row - 1)
+                self._navigate_visible_row(-1)
                 return True
 
             # Enter/Return to select template and load it
@@ -771,13 +1115,15 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
                     event.ignore()
                     return True
             if event.type() == QEvent.Type.MouseButtonPress:
+                self._remember_folder_press(event)
                 self._mouse_click_in_progress = True
                 if event.button() == Qt.MouseButton.LeftButton:
                     self._drag_start_pos = event.position().toPoint()
                     item = self.template_list.itemAt(self._drag_start_pos)
                     if item:
                         item_type = item.data(ROLE_ITEM_TYPE)
-                        if item_type == "template":
+                        if item_type in ("template", "folder"):
+                            self._drag_source_kind = item_type
                             self._drag_source_name = item.data(ROLE_ITEM_PATH)
                         else:
                             self._drag_source_name = None
@@ -786,19 +1132,27 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
                         
             elif event.type() == QEvent.Type.MouseMove:
                 if self._drag_start_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
-                    # If trying to drag a non-template item (e.g., folder), prevent drag
+                    # Inline add controls are not draggable.
                     if self._drag_source_name is None:
                         return True
-                    # Only start drag for templates
+                    # Start after the system drag threshold.
                     distance = (event.position().toPoint() - self._drag_start_pos).manhattanLength()
                     if distance >= QApplication.startDragDistance():
+                        self._folder_rename_press = None
                         self._start_drag()
                         return True
                         
+            elif event.type() == QEvent.Type.MouseButtonDblClick:
+                if self._handle_folder_double_click(event):
+                    return True
+
             elif event.type() == QEvent.Type.MouseButtonRelease:
                 self._drag_start_pos = None
                 self._drag_source_name = None
                 self._mouse_clear_timer.start(0)
+                if getattr(self, "_folder_double_click_release", False):
+                    self._folder_double_click_release = False
+                    return True
                 
             elif event.type() == QEvent.Type.DragEnter:
                 if event.mimeData().hasFormat("application/x-makeproject-template"):
@@ -825,6 +1179,7 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
                 self._clear_drag_hover()
                 
             elif event.type() == QEvent.Type.FocusOut:
+                self._folder_rename_press = None
                 self._finalize_pending_click()
                 
             elif event.type() == QEvent.Type.KeyPress:
@@ -836,30 +1191,9 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
                     current_row = self.template_list.currentRow()
                     if current_row >= self.template_list.count() - 2:
                         return True
-                elif key == Qt.Key.Key_Left:
-                    # Collapse folder when pressing left arrow
-                    current = self.template_list.currentItem()
-                    if current:
-                        item_type = current.data(ROLE_ITEM_TYPE)
-                        if item_type == "folder":
-                            folder = current.data(ROLE_ITEM_PATH)
-                            if folder and self._folder_expanded.get(folder, True):
-                                self._folder_expanded[folder] = False
-                                self.refresh_list()
-                                self._select_item_by_path(folder)
-                                return True
-                elif key == Qt.Key.Key_Right:
-                    # Expand folder when pressing right arrow
-                    current = self.template_list.currentItem()
-                    if current:
-                        item_type = current.data(ROLE_ITEM_TYPE)
-                        if item_type == "folder":
-                            folder = current.data(ROLE_ITEM_PATH)
-                            if folder and not self._folder_expanded.get(folder, True):
-                                self._folder_expanded[folder] = True
-                                self.refresh_list()
-                                self._select_item_by_path(folder)
-                                return True
+                elif key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+                    if self._handle_tree_navigation(key):
+                        return True
                 elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                     current = self.template_list.currentItem()
                     if current:
@@ -892,6 +1226,7 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
         drag = QDrag(self.template_list)
         mime_data = QMimeData()
         mime_data.setData("application/x-makeproject-template", self._drag_source_name.encode())
+        mime_data.setData(self._template_mime + "-kind", getattr(self, "_drag_source_kind", "template").encode())
         drag.setMimeData(mime_data)
 
         # Create enhanced visual drag feedback with shadow
@@ -919,7 +1254,7 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
 
         # Draw main background
         main_rect = QRect(0, 0, total_width, text_height)
-        painter.setBrush(QColor(26, 188, 157, 220))
+        painter.setBrush(QColor(theme_colors(self._list_dark_mode)["selection"]))
         painter.drawRoundedRect(main_rect, 4, 4)
 
         # Draw text
@@ -965,24 +1300,17 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
         self._mouse_click_in_progress = False
 
     def _finalize_pending_click(self):
-        if self._click_timer.isActive():
-            self._click_timer.stop()
-        if self._pending_click_name:
-            if getattr(self, "_pending_click_type", None) == "folder":
-                self._process_single_click_folder()
-                self._mouse_click_in_progress = False
-                return
-            if self._editing_new:
-                self._pending_click_name = None
-                self._mouse_click_in_progress = False
-                return
-            self.template_selected.emit(self._pending_click_name)
-            self._pending_click_name = None
+        self._click_timer.stop()
+        if getattr(self, "_pending_click_type", None) == "folder":
+            self._process_single_click_folder()
+        else:
+            self._process_single_click()
         self._mouse_click_in_progress = False
 
     def _show_context_menu(self, pos):
         item = self.template_list.itemAt(pos)
-        if item is None:
+        if item is None or item.data(ROLE_ITEM_TYPE) == "add_button":
+            self._show_root_context_menu(pos)
             return
         
         item_type = item.data(ROLE_ITEM_TYPE)
@@ -995,6 +1323,7 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
             self.template_list.setCurrentItem(item)
             menu = QMenu(self)
             new_template_action = menu.addAction("New Template")
+            new_folder_action = menu.addAction("New Folder")
             menu.addSeparator()
             rename_action = menu.addAction("Rename")
             show_action = menu.addAction("Show in Finder")
@@ -1003,6 +1332,8 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
             action = menu.exec(self.template_list.viewport().mapToGlobal(pos))
             if action == new_template_action:
                 self._create_new_template(folder=item_path)
+            elif action == new_folder_action:
+                self._create_new_folder(parent=item_path)
             elif action == rename_action:
                 self._start_rename_folder(item_path)
             elif action == show_action:
@@ -1075,9 +1406,19 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
         if content is None:
             return
         new_name = self._next_available_template_name(name)
-        library.save_project_template(new_name, content)
-        self.refresh_list()
+        try:
+            library.save_project_template(new_name, content)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Unable to duplicate template", str(exc))
+            return
         self.template_selected.emit(new_name)
+        self._renaming_template = new_name
+        self._pending_click_name = None
+        self._click_timer.stop()
+        parent = self._get_template_folder(new_name)
+        if parent:
+            self._expand_folder_ancestors(parent)
+        self.refresh_list(immediate=True)
 
     def _on_item_clicked(self, item: QListWidgetItem):
         item_type = item.data(ROLE_ITEM_TYPE)
@@ -1109,19 +1450,19 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
                 self._click_timer.start()
 
     def _process_single_click(self):
-        if self._pending_click_name:
-            if self._editing_new:
-                self._pending_click_name = None
-                return
-            self.template_selected.emit(self._pending_click_name)
+        name = self._pending_click_name
         self._pending_click_name = None
+        if name and not self._editing_new:
+            self.template_selected.emit(name)
 
     def _process_single_click_folder(self):
-        if self._pending_click_name:
-            folder = self._pending_click_name
+        # Refreshing rows can deliver FocusOut synchronously on macOS. Consume
+        # the pending click first so focus handling cannot toggle it again.
+        folder = self._pending_click_name
+        self._pending_click_name = None
+        if folder:
             expanded = self._folder_expanded.get(folder, True)
             self._on_folder_toggled(folder, not expanded)
-        self._pending_click_name = None
 
     def _on_item_double_clicked(self, item: QListWidgetItem):
         self._click_timer.stop()
@@ -1131,10 +1472,8 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
         item_path = item.data(ROLE_ITEM_PATH)
         widget = self.template_list.itemWidget(item)
 
-        if item_type == "folder" and isinstance(widget, FolderListItem) and not widget._editable:
-            if item_path:
-                self._start_rename_folder(item_path)
-        elif item_type == "template" and isinstance(widget, TemplateListItem) and not widget._editable:
+        # Folder double-clicks are checked by the viewport timing handler.
+        if item_type == "template" and isinstance(widget, TemplateListItem) and not widget._editable:
             if item_path:
                 if item_path == "untitled project" and self._current_template is None and self._has_unsaved_changes:
                     self._start_draft_naming(item_path)
@@ -1151,9 +1490,9 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
         self._new_template_folder = folder
         self._renaming_template = None
         self._draft_name_seed = ""
-        # Expand the folder if creating inside one
+        # Reveal the entire parent path when creating inside nested folders.
         if folder:
-            self._folder_expanded[folder] = True
+            self._expand_folder_ancestors(folder)
         self.new_template_requested.emit()
         self.refresh_list()
 
@@ -1234,19 +1573,32 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
         else:
             full_new_name = new_basename
         
-        old_display = self._get_template_display_name(old_name)
-        if old_display == new_basename:
+        normalized = library._sanitize_project_template_name(full_new_name)
+        if normalized is None:
+            QMessageBox.warning(self, "Unable to rename template", "That name is invalid.")
+            self.refresh_list()
+            return
+        full_new_name = normalized.as_posix()
+        if old_name == full_new_name:
             self.refresh_list()
             return
 
         old_path = library.get_project_template_path(old_name)
         if old_path.exists():
-            if library.rename_project_template(old_name, full_new_name):
-                if self._current_template == old_name:
-                    self._current_template = full_new_name
-                if old_name in self._draft_store:
-                    self._draft_store[full_new_name] = self._draft_store.pop(old_name)
-                self.template_renamed.emit(old_name, full_new_name)
+            if not self._prepare_reference_refactor("project", old_name, full_new_name):
+                self.refresh_list()
+                return
+            try:
+                renamed = library.rename_project_template(old_name, full_new_name)
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, "Unable to rename template", str(exc))
+                self.refresh_list()
+                return
+            if renamed:
+                self._remap_template_state(old_name, full_new_name)
+                self._notify_reference_refactor("project", old_name, full_new_name)
+            else:
+                QMessageBox.warning(self, "Unable to rename template", "That name already exists or is invalid.")
             self.refresh_list()
             return
 
@@ -1452,7 +1804,7 @@ class DetailsPanel(QFrame):
         self.setProperty("class", "panel")
         self.setSizePolicy(
             QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Maximum,
+            QSizePolicy.Policy.Preferred,
         )
 
         self._custom_fields = {}
@@ -1464,18 +1816,26 @@ class DetailsPanel(QFrame):
         layout.setSpacing(8)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        header = QLabel("DETAILS")
+        header = QLabel("Details")
         header.setProperty("class", "panelHeader")
         header.setToolTip("Project details for token substitution")
         layout.addWidget(header)
 
-        title_label = QLabel("Title")
-        layout.addWidget(title_label)
-
+        title_row = QWidget()
+        title_layout = QHBoxLayout(title_row)
+        title_layout.setContentsMargins(0, 0, 0, 0)
+        title_layout.setSpacing(8)
+        self.title_label = QLabel("Title")
+        self.title_label.setProperty("class", "muted")
+        self.title_label.setFixedWidth(72)
+        title_layout.addWidget(self.title_label)
         self.title_input = QLineEdit()
         self.title_input.setPlaceholderText("My Project")
+        self.title_input.setMinimumWidth(80)
+        self.title_label.setBuddy(self.title_input)
         self.title_input.textChanged.connect(self.values_changed.emit)
-        layout.addWidget(self.title_input)
+        title_layout.addWidget(self.title_input, 1)
+        layout.addWidget(title_row)
 
         self._custom_fields_container = QWidget()
         self._custom_fields_container.setSizePolicy(
@@ -1562,6 +1922,7 @@ class DetailsPanel(QFrame):
             field["label"].setText(label)
             field["widget"].setPlaceholderText(placeholder)
         self._rebuild_custom_fields_layout(new_order)
+        self._align_field_labels()
         self._apply_tab_order()
 
     def get_custom_field_values(self, apply_defaults: bool = False) -> dict[str, str]:
@@ -1624,16 +1985,31 @@ class DetailsPanel(QFrame):
 
     def _create_field_widgets(self, label: str, placeholder: str):
         container = QWidget()
-        layout = QVBoxLayout(container)
+        layout = QHBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(8)
         label_widget = QLabel(label)
+        label_widget.setProperty("class", "muted")
+        label_widget.setWordWrap(True)
         input_widget = QLineEdit()
+        input_widget.setMinimumWidth(80)
         input_widget.setPlaceholderText(placeholder)
+        label_widget.setBuddy(input_widget)
         layout.addWidget(label_widget)
-        layout.addWidget(input_widget)
+        layout.addWidget(input_widget, 1)
         container.setVisible(False)
         return container, label_widget, input_widget
+
+    def _align_field_labels(self):
+        labels = [self.title_label] + [field["label"] for field in self._custom_fields.values()]
+        width = max(72, min(112, max(label.fontMetrics().horizontalAdvance(label.text()) for label in labels)))
+        for label in labels:
+            label.setFixedWidth(width)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange and hasattr(self, "title_label"):
+            self._align_field_labels()
 
     def _rebuild_custom_fields_layout(self, order: list[str]):
         # Moving layout items does not reparent widgets or steal focus.
@@ -1707,29 +2083,28 @@ class PreviewPanel(QFrame):
 
         header_layout = QHBoxLayout()
 
-        self.header_label = QLabel("PREVIEW")
+        self.header_label = QLabel("Generated files")
         self.header_label.setProperty("class", "panelHeader")
         self.header_label.setToolTip("Preview of the generated project structure")
         header_layout.addWidget(self.header_label)
 
-        header_layout.addStretch()
-
         self.status_label = QLabel("")
         self.status_label.setProperty("class", "muted")
-        header_layout.addWidget(self.status_label)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.status_label.setWordWrap(True)
+        header_layout.addWidget(self.status_label, 1)
 
         layout.addLayout(header_layout)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
         self.splitter = splitter
 
-        self.tree = QTreeWidget()
+        self.tree = GuidedPreviewTree()
+        self.tree.setMinimumHeight(90)
         self.tree.setHeaderHidden(True)
         self.tree.itemClicked.connect(self._on_item_clicked)
         self.tree.currentItemChanged.connect(self._on_current_item_changed)
-        self.tree.setIndentation(14)
-        self.tree.setRootIsDecorated(True)
-        self.tree.setAnimated(True)
         self.tree.installEventFilter(self)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._show_context_menu)
@@ -1748,10 +2123,27 @@ class PreviewPanel(QFrame):
         self.content_view.setMinimumHeight((line_height * 3) + 16)
         self.binary_view = QTextEdit()
         self.binary_view.setReadOnly(True)
+        self.media_preview = MediaPreview()
         self._content_stack = QStackedWidget()
         self._content_stack.addWidget(self.content_view)
         self._content_stack.addWidget(self.binary_view)
-        splitter.addWidget(self._content_stack)
+        self._content_stack.addWidget(self.media_preview)
+        content_container = QWidget()
+        content_layout = QVBoxLayout(content_container)
+        content_layout.setContentsMargins(0, 6, 0, 0)
+        content_layout.setSpacing(6)
+        content_header = QHBoxLayout()
+        self.content_name_label = QLabel("File preview")
+        self.content_name_label.setObjectName("previewContentHeader")
+        self.content_name_label.setProperty("class", "panelHeader")
+        self.content_name_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        content_header.addWidget(self.content_name_label, 1)
+        content_kind = QLabel("Preview")
+        content_kind.setProperty("class", "muted")
+        content_header.addWidget(content_kind)
+        content_layout.addLayout(content_header)
+        content_layout.addWidget(self._content_stack, 1)
+        splitter.addWidget(content_container)
         splitter.setCollapsible(0, False)
         splitter.setCollapsible(1, False)
         splitter.setSizes([260, 200])
@@ -1764,10 +2156,7 @@ class PreviewPanel(QFrame):
         self._displayed_content = None
 
     def set_project_name(self, name: str | None):
-        if name:
-            self.header_label.setText(f"PREVIEW - {name.upper()}")
-        else:
-            self.header_label.setText("PREVIEW")
+        self.header_label.setToolTip(f"Generated files for {name}" if name else "Preview of the generated project structure")
 
     def _set_status(self, message: str, status_class: str):
         self.status_label.setText(message)
@@ -1786,13 +2175,17 @@ class PreviewPanel(QFrame):
             return
 
         contents = {}
+        folder_counts = {}
 
         def snapshot(node, parent_path=""):
             path = f"{parent_path}/{node.name}".lstrip("/")
             if not node.is_folder:
                 contents[path] = node.content
-            return (node.name, node.is_folder, node.source_template,
-                    tuple(snapshot(child, path) for child in node.children))
+            before = len(contents)
+            children = tuple(snapshot(child, path) for child in node.children)
+            if node.is_folder:
+                folder_counts[path] = len(contents) - before
+            return (node.name, node.is_folder, node.source_template, children)
 
         signature = tuple(snapshot(child) for child in root_node.children) if root_node else None
         if root_node and signature == self._tree_structure_signature:
@@ -1847,16 +2240,15 @@ class PreviewPanel(QFrame):
         }
 
         def add_node(parent_item, node, parent_path=""):
-            display_name = node.name + "/" if node.is_folder else node.name
-            item = QTreeWidgetItem([display_name])
+            item = QTreeWidgetItem([node.name])
             full_path = f"{parent_path}/{node.name}".lstrip("/")
             item.setData(0, Qt.ItemDataRole.UserRole, full_path)
             item.setData(0, Qt.ItemDataRole.UserRole + 1, node.is_folder)
+            item.setToolTip(0, full_path)
+            if node.is_folder:
+                item.setData(0, ROLE_FILE_COUNT, folder_counts.get(full_path, 0))
             if node.source_template:
-                item.setForeground(0, QColor("#1ABC9D"))
-                font = item.font(0)
-                font.setBold(True)
-                item.setFont(0, font)
+                item.setToolTip(0, f"{full_path}\nFrom project template: {node.source_template}")
 
             if parent_item:
                 parent_item.addChild(item)
@@ -1945,7 +2337,7 @@ class PreviewPanel(QFrame):
         font.setItalic(True)
         placeholder.setFont(0, font)
         placeholder.setForeground(0, QColor(128, 128, 128))
-        placeholder.setFlags(placeholder.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+        placeholder.setFlags(placeholder.flags() & ~Qt.ItemFlag.ItemIsSelectable & ~Qt.ItemFlag.ItemIsEnabled)
         parent_item.addChild(placeholder)
 
     def eventFilter(self, obj, event):
@@ -1996,6 +2388,9 @@ class PreviewPanel(QFrame):
 
     def _clear_content_view(self):
         self._displayed_content = None
+        self.content_name_label.setText("File preview")
+        self.content_name_label.setToolTip("")
+        self.media_preview.clear()
         self._content_stack.setCurrentWidget(self.content_view)
         self.content_view.clear()
         self.content_view.setPlaceholderText("Select a file to preview its contents.")
@@ -2007,33 +2402,27 @@ class PreviewPanel(QFrame):
             self._clear_content_view()
             return
         path = item.data(0, Qt.ItemDataRole.UserRole)
+        self.content_name_label.setText(Path(path).name if path else "File preview")
+        self.content_name_label.setToolTip(path or "")
         content = self._file_contents.get(path, "")
         state = (path, content)
         if self._displayed_content == state:
             return
         same_path = self._displayed_content is not None and self._displayed_content[0] == path
         self._displayed_content = state
+        if self.media_preview.supports_file(path or ""):
+            self._content_stack.setCurrentWidget(self.media_preview)
+            self.media_preview.set_content(path, content)
+            return
+        self.media_preview.clear()
         if isinstance(content, bytes):
-            from html import escape
-            from PyQt6.QtGui import QImage, QTextDocument
             self._content_stack.setCurrentWidget(self.binary_view)
             self.binary_view.clear()
             filename = Path(path).name
             size_kb = len(content) / 1024
             size = (f"{len(content)} bytes" if size_kb < 1 else
                     f"{size_kb:.1f} KB" if size_kb < 1024 else f"{size_kb / 1024:.1f} MB")
-            image = QImage.fromData(content) if Path(path).suffix.lower() in {
-                ".png", ".jpg", ".jpeg", ".gif", ".bmp",
-            } else QImage()
-            if not image.isNull():
-                url = QUrl("makeproject-preview:image")
-                self.binary_view.document().addResource(QTextDocument.ResourceType.ImageResource, url, image)
-                width = min(image.width(), max(100, self.binary_view.viewport().width() - 40))
-                self.binary_view.setHtml(
-                    f'<p>{escape(filename)} — {size}</p><img src="{url.toString()}" width="{width}">'
-                )
-            else:
-                self.binary_view.setPlaceholderText(f"{filename}\n{size}\n\nBinary file; open in an external viewer.")
+            self.binary_view.setPlaceholderText(f"{filename}\n{size}\n\nBinary file; open in an external viewer.")
             return
         self._content_stack.setCurrentWidget(self.content_view)
         vertical = self.content_view.verticalScrollBar().value() if same_path else 0
@@ -2064,7 +2453,7 @@ class PreviewPanel(QFrame):
         else:
             generate_action = menu.addAction("Generate this file")
 
-        action = menu.exec(self.tree.mapToGlobal(pos))
+        action = menu.exec(self.tree.viewport().mapToGlobal(pos))
 
         if action == generate_action:
             self.generate_item_requested.emit(path)
@@ -2075,9 +2464,6 @@ class PreviewPanel(QFrame):
         is_placeholder = item.data(0, Qt.ItemDataRole.UserRole + 2)
         if is_placeholder:
             return
-        is_folder = item.data(0, Qt.ItemDataRole.UserRole + 1)
-        if is_folder:
-            item.setExpanded(not item.isExpanded())
         self._update_content_for_item(item)
 
     def _on_current_item_changed(self, current: QTreeWidgetItem, previous: QTreeWidgetItem):
@@ -2107,11 +2493,12 @@ class PreviewPanel(QFrame):
         return None
 
     def _apply_disclosure_icons(self):
-        self.tree.setStyleSheet(get_disclosure_stylesheet(self._dark_mode))
+        self.tree.set_dark_mode(self._dark_mode)
 
     def set_dark_mode(self, dark_mode: bool):
         self._dark_mode = dark_mode
         self.content_view.set_dark_mode(dark_mode)
+        self.media_preview.set_dark_mode(dark_mode)
         self._apply_disclosure_icons()
         self.tree.update()
 
@@ -2126,10 +2513,13 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
     templates_changed = pyqtSignal()
     generate_file_requested = pyqtSignal(str, object)  # Emits (template_name, content)
 
+    references_changed = pyqtSignal(str, str, str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("fileTemplatesPanel")
         self.setProperty("class", "panel")
+        self.setAcceptDrops(True)
 
         self._current_template = None
         self._has_unsaved_changes = False
@@ -2170,18 +2560,15 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         self._drag_start_pos = None
         self._drag_source_name = None
         self._drag_hover_item = None  # Currently highlighted drop target
+        self._import_job = None
 
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(12, 12, 12, 12)
-        main_layout.setSpacing(8)
-
-        header = QLabel("FILE TEMPLATES")
-        header.setProperty("class", "panelHeader")
-        header.setToolTip("Reusable file content templates with token support")
-        main_layout.addWidget(header)
+        main_layout.setContentsMargins(8, 4, 12, 8)
+        main_layout.setSpacing(6)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter = splitter
+        splitter.setChildrenCollapsible(False)
 
         left_widget = QWidget()
         left_layout = QVBoxLayout(left_widget)
@@ -2218,6 +2605,12 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         
         left_layout.addWidget(self.template_list, 1)
 
+        self.import_status = QLabel()
+        self.import_status.setProperty("class", "muted")
+        self.import_status.setWordWrap(True)
+        self.import_status.hide()
+        left_layout.addWidget(self.import_status)
+
         splitter.addWidget(left_widget)
 
         right_widget = QWidget()
@@ -2225,21 +2618,34 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(8)
 
+        self.editor_header = QLabel("File template")
+        self.editor_header.setObjectName("fileTemplateHeader")
+        self.editor_header.setProperty("class", "panelHeader")
+        self.editor_header.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        right_layout.addWidget(self.editor_header)
         self.editor = CodeEditor(
             indent_size=4,
             placeholder="Template content\nSupports {mp:Token} syntax...",
         )
         self.editor.textChanged.connect(self._track_unsaved_changes)
-        right_layout.addWidget(self.editor, 1)
+        self.editor.installEventFilter(self)
+        self.editor.viewport().installEventFilter(self)
+        self.media_preview = MediaPreview()
+        self._editor_stack = QStackedWidget()
+        self._editor_stack.setMinimumWidth(160)
+        self._editor_stack.addWidget(self.editor)
+        self._editor_stack.addWidget(self.media_preview)
+        right_layout.addWidget(self._editor_stack, 1)
 
         ref_layout = QHBoxLayout()
         self.reference_label = QLabel("Reference: template: <name>")
         self.reference_label.setProperty("class", "reference")
+        self.reference_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         ref_layout.addWidget(self.reference_label)
 
         ref_layout.addStretch()
 
-        self.insert_btn = QPushButton("Insert File Template")
+        self.insert_btn = QPushButton("Insert file template")
         self.insert_btn.clicked.connect(self._insert_reference)
         ref_layout.addWidget(self.insert_btn)
 
@@ -2251,6 +2657,98 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         main_layout.addWidget(splitter, 1)
 
         self.refresh_list()
+
+    def _set_template_reference(self, name=None):
+        self.reference_label.setText(f"Reference: template: {name}" if name else "Reference: template: <name>")
+        self.reference_label.setToolTip(self.reference_label.text())
+        self.editor_header.setText(Path(name).name if name else "File template")
+        self.editor_header.setToolTip(name or "Reusable file content template")
+
+    def _show_text_editor(self):
+        self.media_preview.clear()
+        self._editor_stack.setCurrentWidget(self.editor)
+        self.editor.setReadOnly(False)
+        self.editor.set_filename("")
+        self.editor.setPlaceholderText("Template content\nSupports {mp:Token} syntax...")
+
+    def _accepts_drop(self, mime):
+        return self._import_job is None and (
+            mime.hasFormat(self._template_mime)
+            or (mime.hasUrls() and any(url.isLocalFile() for url in mime.urls()))
+        )
+
+    def _handle_drop(self, event):
+        if event.mimeData().hasFormat(self._template_mime):
+            super()._handle_drop(event)
+        else:
+            self._import_dropped_urls(event, event.position().toPoint())
+
+    def _import_dropped_urls(self, event, position):
+        event.ignore()
+        self._stop_drag_scroll()
+        self._clear_drag_hover()
+        if not self._accepts_drop(event.mimeData()):
+            return
+        sources = list(dict.fromkeys(Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()))
+        if not sources:
+            return
+        target = self.template_list.itemAt(position)
+        folder = self._drop_folder(target)
+        from .import_jobs import FileImportJob
+        self._import_job = FileImportJob(sources, folder)
+        self._import_job.signals.finished.connect(self._finish_import)
+        self.import_status.setText(f"Importing {len(sources)} item{'s' if len(sources) != 1 else ''}…")
+        self.import_status.show()
+        self.template_list.setEnabled(False)
+        self.search_box.setEnabled(False)
+        QThreadPool.globalInstance().start(self._import_job)
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+
+    def _finish_import(self, imported, errors):
+        self._import_job = None
+        self.template_list.setEnabled(True)
+        self.search_box.setEnabled(True)
+        self.import_status.hide()
+        if imported:
+            self.search_box.clear()
+            self._search_filter = ""
+            for name in imported:
+                parent = self._get_template_folder(name)
+                if parent:
+                    self._expand_folder_ancestors(parent)
+            self._save_folder_states()
+            self.refresh_list(immediate=True)
+            unnamed_draft = self._current_template is None and bool(self.editor.toPlainText())
+            if not self._editing_new and not unnamed_draft:
+                self._select_item_by_path(imported[-1])
+            self.templates_changed.emit()
+        if errors:
+            QMessageBox.warning(self, "Some items could not be imported", "\n\n".join(errors))
+
+    def dragEnterEvent(self, event):
+        if self._accepts_drop(event.mimeData()) and event.mimeData().hasUrls():
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if self._accepts_drop(event.mimeData()) and event.mimeData().hasUrls():
+            position = self.template_list.viewport().mapFrom(self, event.position().toPoint())
+            self._update_drag_hover(self.template_list.itemAt(position))
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self._clear_drag_hover()
+        event.accept()
+
+    def dropEvent(self, event):
+        position = self.template_list.viewport().mapFrom(self, event.position().toPoint())
+        self._import_dropped_urls(event, position)
 
     def _reset_editor_scroll(self):
         self.editor.horizontalScrollBar().setValue(0)
@@ -2294,7 +2792,12 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         self._refreshing = True
         self._clear_drag_hover()
         scroll_position = self.template_list.verticalScrollBar().value()
+        selected = self.template_list.currentItem()
+        selected_folder = selected.data(ROLE_ITEM_PATH) if selected and selected.data(ROLE_ITEM_TYPE) == "folder" else None
         self.template_list.setUpdatesEnabled(False)
+        if self._editing_new:
+            self._capture_new_template_name()
+        self._capture_name_edit_state()
         self.template_list.clear()
 
         template_names = library.list_file_template_names()
@@ -2302,117 +2805,11 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         unsaved_names = set(self._drafts.keys())
         if self._has_unsaved_changes and self._current_template:
             unsaved_names.add(self._current_template)
-
-        # Apply search filter if active
-        if self._search_filter:
-            # Filter templates by name (case-insensitive substring match)
-            template_names = [t for t in template_names if self._search_filter in t.lower()]
-
-            # Filter folders to only show those containing matching templates
-            folders_with_matches = set()
-            for t in template_names:
-                # Check if template is in a folder
-                if '/' in t:
-                    folder = t.split('/')[0]
-                    folders_with_matches.add(folder)
-            folders = [f for f in folders if f in folders_with_matches]
-
-        # Track which templates are in folders
-        templates_in_folders = set()
-        for folder in folders:
-            for t in template_names:
-                if t.startswith(f"{folder}/"):
-                    templates_in_folders.add(t)
-
-        # Add folders first
-        for folder in folders:
-            if folder == self._renaming_folder:
-                item = QListWidgetItem()
-                widget = FolderListItem(
-                    folder,
-                    editable=True,
-                    placeholder="Folder name...",
-                    expanded=self._folder_expanded.get(folder, True),
-                )
-                widget.name_edited.connect(self._on_folder_rename_confirmed)
-                widget.name_canceled.connect(self._on_folder_rename_canceled)
-                widget.name_edit.setText(folder)
-                item.setData(ROLE_ITEM_TYPE, "folder")
-                item.setData(ROLE_ITEM_PATH, folder)
-                item.setSizeHint(widget.sizeHint())
-                self.template_list.addItem(item)
-                self.template_list.setItemWidget(item, widget)
-                QTimer.singleShot(50, widget.focus_edit)
-            else:
-                expanded = self._folder_expanded.get(folder, True)
-                item = QListWidgetItem()
-                widget = FolderListItem(
-                    folder,
-                    expanded=expanded,
-                )
-                widget.rename_requested.connect(self._start_rename_folder)
-                widget.delete_clicked.connect(self._delete_folder)
-                widget.toggled.connect(self._on_folder_toggled)
-                item.setData(ROLE_ITEM_TYPE, "folder")
-                item.setData(ROLE_ITEM_PATH, folder)
-                item.setSizeHint(widget.sizeHint())
-                self.template_list.addItem(item)
-                self.template_list.setItemWidget(item, widget)
-
-            # Add templates inside folder if expanded
-            if self._search_filter or self._folder_expanded.get(folder, True):
-                folder_templates = [t for t in template_names if t.startswith(f"{folder}/")]
-                for name in folder_templates:
-                    self._add_template_item(name, unsaved_names, indent=True)
-                
-                # Add new template input inside this folder if creating here
-                if self._editing_new and self._new_template_folder == folder:
-                    item = QListWidgetItem()
-                    widget = TemplateListItem(
-                        "",
-                        editable=True,
-                        placeholder="filename.ext",
-                    )
-                    widget.name_edited.connect(self._on_new_name_confirmed)
-                    widget.name_canceled.connect(self._on_new_name_canceled)
-                    item.setData(ROLE_ITEM_TYPE, "template")
-                    item.setData(ROLE_ITEM_PATH, "")
-                    item.setSizeHint(widget.sizeHint())
-                    # Add indentation for folder context
-                    layout = widget.layout()
-                    if layout:
-                        margins = layout.contentsMargins()
-                        layout.setContentsMargins(margins.left() + 20, margins.top(), margins.right(), margins.bottom())
-                    self.template_list.addItem(item)
-                    self.template_list.setItemWidget(item, widget)
-                    self.template_list.setCurrentItem(item)
-                    QTimer.singleShot(50, widget.focus_edit)
-
-        # Add templates at root level (not in any folder)
-        for name in template_names:
-            if name not in templates_in_folders:
-                self._add_template_item(name, unsaved_names, indent=False)
-
-        # Handle editing new template (only at root level)
-        if self._editing_new and not self._new_template_folder:
-            item = QListWidgetItem()
-            widget = TemplateListItem(
-                "",
-                editable=True,
-                placeholder="filename.ext",
-            )
-            widget.name_edited.connect(self._on_new_name_confirmed)
-            widget.name_canceled.connect(self._on_new_name_canceled)
-            item.setData(ROLE_ITEM_TYPE, "template")
-            item.setData(ROLE_ITEM_PATH, "")
-            item.setSizeHint(widget.sizeHint())
-            self.template_list.addItem(item)
-            self.template_list.setItemWidget(item, widget)
-            self.template_list.setCurrentItem(item)
-            QTimer.singleShot(50, widget.focus_edit)
+        self._populate_template_tree(template_names, folders, unsaved_names)
 
         add_item = QListWidgetItem()
         add_widget = AddTemplateButton()
+        add_widget.set_dark_mode(self._list_dark_mode)
         add_widget.clicked.connect(self._create_new_template)
         add_widget.folder_clicked.connect(self._create_new_folder)
         add_item.setData(ROLE_ITEM_TYPE, "add_button")
@@ -2425,22 +2822,14 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         self.template_list.addItem(add_item)
         self.template_list.setItemWidget(add_item, add_widget)
 
+        if selected_folder and not (self._editing_new or self._renaming_folder or self._renaming_template):
+            self._select_item_by_path(selected_folder)
         self.template_list.verticalScrollBar().setValue(scroll_position)
         self.template_list.setUpdatesEnabled(True)
         self._refreshing = False
         if self._refresh_pending:
             self._refresh_pending = False
             QTimer.singleShot(0, self._execute_refresh)
-
-    def _create_new_folder(self):
-        """Create a new folder and show rename input."""
-        folder_name = self._generate_unique_folder_name("New Folder")
-        library.create_file_template_folder(folder_name)
-        self._folder_expanded[folder_name] = True
-        self._renaming_folder = folder_name
-        self.refresh_list()
-        self._select_item_by_path(folder_name)
-        self.template_list.setFocus()
 
     def _add_template_item(self, name: str, unsaved_names: set, indent: bool = False):
         """Add a template item to the list."""
@@ -2458,18 +2847,13 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
             )
             widget.name_canceled.connect(lambda old: self._on_rename_canceled(name))
             widget.name_edit.setText(display_name)
-            if indent:
-                layout = widget.layout()
-                if layout:
-                    margins = layout.contentsMargins()
-                    layout.setContentsMargins(Dimensions.LIST_ITEM_INDENT, margins.top(), margins.right(), margins.bottom())
             item.setData(ROLE_ITEM_TYPE, "template")
             item.setData(ROLE_ITEM_PATH, name)
             item.setSizeHint(widget.sizeHint())
-            self.template_list.addItem(item)
+            self._append_tree_item(item)
             self.template_list.setItemWidget(item, widget)
             self.template_list.setCurrentItem(item)
-            QTimer.singleShot(50, widget.focus_edit)
+            self._focus_name_row(widget, "template", name)
         else:
             item = QListWidgetItem()
             widget = TemplateListItem(
@@ -2480,15 +2864,10 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
             widget.delete_clicked.connect(lambda n=name: self._delete_template(n))
             if name in unsaved_names:
                 widget.set_unsaved(True)
-            if indent:
-                layout = widget.layout()
-                if layout:
-                    margins = layout.contentsMargins()
-                    layout.setContentsMargins(Dimensions.LIST_ITEM_INDENT, margins.top(), margins.right(), margins.bottom())
             item.setData(ROLE_ITEM_TYPE, "template")
             item.setData(ROLE_ITEM_PATH, name)
             item.setSizeHint(widget.sizeHint())
-            self.template_list.addItem(item)
+            self._append_tree_item(item)
             self.template_list.setItemWidget(item, widget)
 
             if name == self._current_template:
@@ -2504,9 +2883,8 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
     def _on_folder_toggled(self, folder: str, expanded: bool):
         """Handle folder expand/collapse."""
         self._folder_expanded[folder] = expanded
+        self._toggle_tree_folder(folder, expanded)
         self._save_folder_states()
-        self.refresh_list(immediate=True)
-        self._select_item_by_path(folder)
 
     def _select_item_by_path(self, path: str):
         """Select an item in the list by its path."""
@@ -2538,19 +2916,25 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
 
     def _on_folder_rename_confirmed(self, old_name: str, new_name: str):
         self._renaming_folder = None
+        if new_name:
+            new_name = (PurePosixPath(old_name).parent / new_name).as_posix()
         if old_name != new_name and new_name:
+            if not self._prepare_reference_refactor("folder", old_name, new_name):
+                self.refresh_list()
+                return
             names = set(library.get_file_templates_in_folder(old_name))
             names.update(name for name in self._drafts if name.startswith(f"{old_name}/"))
             try:
                 renamed = library.rename_file_template_folder(old_name, new_name)
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 QMessageBox.warning(self, "Unable to rename folder", str(exc))
-                renamed = False
+                self.refresh_list()
+                return
             if renamed:
-                if old_name in self._folder_expanded:
-                    self._folder_expanded[new_name] = self._folder_expanded.pop(old_name)
+                self._remap_folder_states(old_name, new_name)
                 for name in names:
                     self._remap_template_state(name, new_name + name[len(old_name):])
+                self._notify_reference_refactor("folder", old_name, new_name)
                 self._save_folder_states()
                 self.templates_changed.emit()
             else:
@@ -2576,7 +2960,7 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         for name in list(self._drafts):
             if name.startswith(f"{folder}/"):
                 self._drafts.pop(name, None)
-        self._folder_expanded.pop(folder, None)
+        self._remap_folder_states(folder, None)
         self._save_folder_states()
 
         # Clear current template if it was in the deleted folder
@@ -2584,8 +2968,9 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
             self._current_template = None
             self._has_unsaved_changes = False
             self._original_content = ""
+            self._show_text_editor()
             self.editor.clear()
-            self.reference_label.setText("Reference: template: <name>")
+            self._set_template_reference()
         
         self.refresh_list()
         self.templates_changed.emit()
@@ -2622,6 +3007,21 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         from PyQt6.QtCore import QEvent, QMimeData
         from PyQt6.QtGui import QDrag
 
+        # Finder URLs dropped over search/editor areas import at the library root.
+        # Keep ordinary text drags under the editor's native handling.
+        if (hasattr(self, "editor") and obj in (self.search_box, self.editor, self.editor.viewport())
+                and event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop)
+                and event.mimeData().hasUrls()):
+            if not self._accepts_drop(event.mimeData()):
+                event.ignore()
+            elif event.type() == QEvent.Type.Drop:
+                position = self.template_list.viewport().mapFromGlobal(obj.mapToGlobal(event.position().toPoint()))
+                self._import_dropped_urls(event, position)
+            else:
+                event.setDropAction(Qt.DropAction.CopyAction)
+                event.accept()
+            return True
+
         # Handle keyboard events in search box
         if hasattr(self, 'search_box') and obj == self.search_box and event.type() == QEvent.Type.KeyPress:
             key = event.key()
@@ -2633,21 +3033,11 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
 
             # Arrow keys to navigate template list
             elif key == Qt.Key.Key_Down:
-                if self.template_list.count() > 0:
-                    current_row = self.template_list.currentRow()
-                    if current_row < 0:
-                        self.template_list.setCurrentRow(0)
-                    elif current_row < self.template_list.count() - 1:
-                        self.template_list.setCurrentRow(current_row + 1)
+                self._navigate_visible_row(1)
                 return True
 
             elif key == Qt.Key.Key_Up:
-                if self.template_list.count() > 0:
-                    current_row = self.template_list.currentRow()
-                    if current_row < 0:
-                        self.template_list.setCurrentRow(0)
-                    elif current_row > 0:
-                        self.template_list.setCurrentRow(current_row - 1)
+                self._navigate_visible_row(-1)
                 return True
 
             # Enter/Return to select template and load it
@@ -2666,17 +3056,19 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
 
         if hasattr(self, 'template_list') and obj in (self.template_list, self.template_list.viewport()):
             if event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop):
-                if not event.mimeData().hasFormat(self._template_mime):
+                if not self._accepts_drop(event.mimeData()):
                     event.ignore()
                     return True
             if event.type() == QEvent.Type.MouseButtonPress:
+                self._remember_folder_press(event)
                 self._mouse_click_in_progress = True
                 if event.button() == Qt.MouseButton.LeftButton:
                     self._drag_start_pos = event.position().toPoint()
                     item = self.template_list.itemAt(self._drag_start_pos)
                     if item:
                         item_type = item.data(ROLE_ITEM_TYPE)
-                        if item_type == "template":
+                        if item_type in ("template", "folder"):
+                            self._drag_source_kind = item_type
                             self._drag_source_name = item.data(ROLE_ITEM_PATH)
                         else:
                             self._drag_source_name = None
@@ -2685,36 +3077,56 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
                         
             elif event.type() == QEvent.Type.MouseMove:
                 if self._drag_start_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
-                    # If trying to drag a non-template item (e.g., folder), prevent drag
+                    # Inline add controls are not draggable.
                     if self._drag_source_name is None:
                         return True
-                    # Only start drag for templates
+                    # Start after the system drag threshold.
                     distance = (event.position().toPoint() - self._drag_start_pos).manhattanLength()
                     if distance >= QApplication.startDragDistance():
+                        self._folder_rename_press = None
                         self._start_drag()
                         return True
                         
+            elif event.type() == QEvent.Type.MouseButtonDblClick:
+                if self._handle_folder_double_click(event):
+                    return True
+
             elif event.type() == QEvent.Type.MouseButtonRelease:
                 self._drag_start_pos = None
                 self._drag_source_name = None
                 self._mouse_clear_timer.start(0)
+                if getattr(self, "_folder_double_click_release", False):
+                    self._folder_double_click_release = False
+                    return True
                 
             elif event.type() == QEvent.Type.DragEnter:
-                if event.mimeData().hasFormat("application/x-makeproject-filetemplate"):
-                    event.acceptProposedAction()
+                if self._accepts_drop(event.mimeData()):
+                    if event.mimeData().hasUrls() and not event.mimeData().hasFormat(self._template_mime):
+                        self._drag_source_name = None
+                        self._drag_source_kind = None
+                        event.setDropAction(Qt.DropAction.CopyAction)
+                        event.accept()
+                    else:
+                        event.acceptProposedAction()
                     return True
                     
             elif event.type() == QEvent.Type.DragMove:
-                if event.mimeData().hasFormat("application/x-makeproject-filetemplate"):
+                if self._accepts_drop(event.mimeData()):
                     drop_pos = event.position().toPoint()
                     target_item = self.template_list.itemAt(drop_pos)
                     self._update_drag_hover(target_item)
                     self._update_drag_autoscroll(drop_pos)
-                    event.acceptProposedAction()
+                    if event.mimeData().hasUrls() and not event.mimeData().hasFormat(self._template_mime):
+                        self._drag_source_name = None
+                        self._drag_source_kind = None
+                        event.setDropAction(Qt.DropAction.CopyAction)
+                        event.accept()
+                    else:
+                        event.acceptProposedAction()
                     return True
                     
             elif event.type() == QEvent.Type.Drop:
-                if event.mimeData().hasFormat("application/x-makeproject-filetemplate"):
+                if self._accepts_drop(event.mimeData()):
                     self._clear_drag_hover()
                     self._handle_drop(event)
                     return True
@@ -2724,6 +3136,7 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
                 self._clear_drag_hover()
                     
             elif event.type() == QEvent.Type.FocusOut:
+                self._folder_rename_press = None
                 self._finalize_pending_click()
                 
             elif event.type() == QEvent.Type.KeyPress:
@@ -2735,30 +3148,9 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
                     current_row = self.template_list.currentRow()
                     if current_row >= self.template_list.count() - 2:
                         return True
-                elif key == Qt.Key.Key_Left:
-                    # Collapse folder when pressing left arrow
-                    current = self.template_list.currentItem()
-                    if current:
-                        item_type = current.data(ROLE_ITEM_TYPE)
-                        if item_type == "folder":
-                            folder = current.data(ROLE_ITEM_PATH)
-                            if folder and self._folder_expanded.get(folder, True):
-                                self._folder_expanded[folder] = False
-                                self.refresh_list()
-                                self._select_item_by_path(folder)
-                                return True
-                elif key == Qt.Key.Key_Right:
-                    # Expand folder when pressing right arrow
-                    current = self.template_list.currentItem()
-                    if current:
-                        item_type = current.data(ROLE_ITEM_TYPE)
-                        if item_type == "folder":
-                            folder = current.data(ROLE_ITEM_PATH)
-                            if folder and not self._folder_expanded.get(folder, True):
-                                self._folder_expanded[folder] = True
-                                self.refresh_list()
-                                self._select_item_by_path(folder)
-                                return True
+                elif key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+                    if self._handle_tree_navigation(key):
+                        return True
                 elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                     current = self.template_list.currentItem()
                     if current:
@@ -2788,6 +3180,7 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         drag = QDrag(self.template_list)
         mime_data = QMimeData()
         mime_data.setData("application/x-makeproject-filetemplate", self._drag_source_name.encode())
+        mime_data.setData(self._template_mime + "-kind", getattr(self, "_drag_source_kind", "template").encode())
         drag.setMimeData(mime_data)
 
         # Create enhanced visual drag feedback with shadow
@@ -2815,7 +3208,7 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
 
         # Draw main background
         main_rect = QRect(0, 0, total_width, text_height)
-        painter.setBrush(QColor(26, 188, 157, 220))
+        painter.setBrush(QColor(theme_colors(self._list_dark_mode)["selection"]))
         painter.drawRoundedRect(main_rect, 4, 4)
 
         # Draw text
@@ -2859,19 +3252,17 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         self._mouse_click_in_progress = False
 
     def _finalize_pending_click(self):
-        if self._click_timer.isActive():
-            self._click_timer.stop()
-        if self._pending_click_name:
-            if getattr(self, "_pending_click_type", None) == "folder":
-                self._process_single_click_folder()
-            else:
-                self._load_template(self._pending_click_name)
-            self._pending_click_name = None
+        self._click_timer.stop()
+        if getattr(self, "_pending_click_type", None) == "folder":
+            self._process_single_click_folder()
+        else:
+            self._process_single_click()
         self._mouse_click_in_progress = False
 
     def _show_context_menu(self, pos):
         item = self.template_list.itemAt(pos)
-        if item is None:
+        if item is None or item.data(ROLE_ITEM_TYPE) == "add_button":
+            self._show_root_context_menu(pos)
             return
         
         item_type = item.data(ROLE_ITEM_TYPE)
@@ -2884,6 +3275,7 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
             self.template_list.setCurrentItem(item)
             menu = QMenu(self)
             new_template_action = menu.addAction("New Template")
+            new_folder_action = menu.addAction("New Folder")
             generate_folder_action = menu.addAction("Generate this folder")
             menu.addSeparator()
             rename_action = menu.addAction("Rename")
@@ -2893,6 +3285,8 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
             action = menu.exec(self.template_list.viewport().mapToGlobal(pos))
             if action == new_template_action:
                 self._create_new_template(folder=item_path)
+            elif action == new_folder_action:
+                self._create_new_folder(parent=item_path)
             elif action == generate_folder_action:
                 self._generate_folder(item_path)
             elif action == rename_action:
@@ -2971,37 +3365,19 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         if content is None:
             return
         new_name = self._next_available_template_name(name)
-        self._stash_current_template()
-        library.save_file_template(new_name, content)
-        self.editor.set_filename(new_name)
-        self._drafts.pop(new_name, None)
-        self._current_template = new_name
-        self._original_content = content
-        self._has_unsaved_changes = False
-        self.editor.blockSignals(True)
-
-        # Check if content is bytes (binary file)
-        if isinstance(content, bytes):
-            size_kb = len(content) / 1024
-            if size_kb < 1:
-                size_str = f"{len(content)} bytes"
-            elif size_kb < 1024:
-                size_str = f"{size_kb:.1f} KB"
-            else:
-                size_str = f"{size_kb / 1024:.1f} MB"
-            info_text = f"{new_name}\n{size_str}\n\nBinary file - cannot be edited as text"
-            self.editor.clear()  # Clear content so placeholder shows
-            self.editor.setPlaceholderText(info_text)
-            self.editor.setReadOnly(True)
-        else:
-            self.editor.setReadOnly(False)
-            self.editor.setPlaceholderText("")  # Clear placeholder for text files
-            self.editor.setPlainText(content)
-
-        self.editor.blockSignals(False)
-        self._reset_editor_scroll()
-        self.reference_label.setText(f"Reference: template: {new_name}")
-        self.refresh_list()
+        try:
+            library.save_file_template(new_name, content)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Unable to duplicate template", str(exc))
+            return
+        self._load_template(new_name)
+        self._renaming_template = new_name
+        self._pending_click_name = None
+        self._click_timer.stop()
+        parent = self._get_template_folder(new_name)
+        if parent:
+            self._expand_folder_ancestors(parent)
+        self.refresh_list(immediate=True)
         self.templates_changed.emit()
 
     def _generate_file_from_template(self, name: str, content: str | bytes):
@@ -3072,16 +3448,19 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
                 self._click_timer.start()
 
     def _process_single_click(self):
-        if self._pending_click_name:
-            self._load_template(self._pending_click_name)
+        name = self._pending_click_name
         self._pending_click_name = None
+        if name:
+            self._load_template(name)
 
     def _process_single_click_folder(self):
-        if self._pending_click_name:
-            folder = self._pending_click_name
+        # Refreshing rows can deliver FocusOut synchronously on macOS. Consume
+        # the pending click first so focus handling cannot toggle it again.
+        folder = self._pending_click_name
+        self._pending_click_name = None
+        if folder:
             expanded = self._folder_expanded.get(folder, True)
             self._on_folder_toggled(folder, not expanded)
-        self._pending_click_name = None
 
     def _on_item_double_clicked(self, item: QListWidgetItem):
         self._click_timer.stop()
@@ -3091,10 +3470,8 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         item_path = item.data(ROLE_ITEM_PATH)
         widget = self.template_list.itemWidget(item)
 
-        if item_type == "folder" and isinstance(widget, FolderListItem) and not widget._editable:
-            if item_path:
-                self._start_rename_folder(item_path)
-        elif item_type == "template" and isinstance(widget, TemplateListItem) and not widget._editable:
+        # Folder double-clicks are checked by the viewport timing handler.
+        if item_type == "template" and isinstance(widget, TemplateListItem) and not widget._editable:
             if item_path:
                 self._renaming_template = item_path
                 self.refresh_list()
@@ -3104,6 +3481,7 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         self._stash_current_template()
         content = library.get_file_template(name)
         if content is not None:
+            self._show_text_editor()
             self.editor.set_filename(name)
             self.editor.setPlaceholderText("Template content\nSupports {mp:Token} syntax...")
             # Check if content is bytes (binary file)
@@ -3130,7 +3508,10 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
                 self.editor.setReadOnly(True)  # Make read-only for binary files
                 self.editor.blockSignals(False)
                 self._reset_editor_scroll()
-                self.reference_label.setText(f"Reference: template: {name}")
+                self._set_template_reference(name)
+                if self.media_preview.supports_file(name):
+                    self.media_preview.set_content(name, content)
+                    self._editor_stack.setCurrentWidget(self.media_preview)
                 self.refresh_list()  # Update list to show correct state
             else:
                 # Text file - load normally
@@ -3144,7 +3525,7 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
                 self.editor.setPlainText(editor_content)
                 self.editor.blockSignals(False)
                 self._reset_editor_scroll()
-                self.reference_label.setText(f"Reference: template: {name}")
+                self._set_template_reference(name)
                 self.refresh_list()
 
     def _create_new_template(self, folder: str = None):
@@ -3155,18 +3536,23 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         self._editing_new = True
         self._new_template_folder = folder
         self._renaming_template = None
-        # Expand the folder if creating inside one
+        self._draft_name_seed = ""
+        # Reveal the entire parent path when creating inside nested folders.
         if folder:
-            self._folder_expanded[folder] = True
+            self._expand_folder_ancestors(folder)
+        self._show_text_editor()
         self.editor.setReadOnly(False)
         self.editor.set_filename("")
         self.editor.setPlaceholderText("Template content\nSupports {mp:Token} syntax...")
         self.editor.clear()
         self._reset_editor_scroll()
-        self.reference_label.setText("Reference: template: <name>")
+        self._set_template_reference()
         self.refresh_list()
 
     def _on_new_name_confirmed(self, old_name: str, new_name: str):
+        if self._refreshing:
+            return
+        self._draft_name_seed = ""
         name = new_name.strip()
         
         # Prepend folder path if creating in a folder
@@ -3221,13 +3607,18 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
             self.template_list.setFocus()
             return
             
+        if not self._prepare_reference_refactor("file", old_name, full_new_name):
+            self.refresh_list()
+            return
         try:
             renamed = library.rename_file_template(old_name, full_new_name)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Unable to rename template", str(exc))
-            renamed = False
+            self.refresh_list()
+            return
         if renamed:
             self._remap_template_state(old_name, full_new_name)
+            self._notify_reference_refactor("file", old_name, full_new_name)
         else:
             QMessageBox.warning(self, "Unable to rename template", "That name already exists or is invalid.")
         self.refresh_list()
@@ -3282,7 +3673,7 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         self._original_content = content
         self._has_unsaved_changes = False
         self._drafts.pop(self._current_template, None)
-        self.reference_label.setText(f"Reference: template: {self._current_template}")
+        self._set_template_reference(self._current_template)
         self.refresh_list()
         self.templates_changed.emit()
 
@@ -3296,13 +3687,14 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         self._editing_new = False
         self._renaming_template = None
         self.editor.blockSignals(True)
+        self._show_text_editor()
         self.editor.setReadOnly(False)
         self.editor.set_filename(name)
         self.editor.setPlaceholderText("Template content\nSupports {mp:Token} syntax...")
         self.editor.setPlainText(editor_content)
         self.editor.blockSignals(False)
         self._reset_editor_scroll()
-        self.reference_label.setText(f"Reference: template: {name}")
+        self._set_template_reference(name)
         if editor_content != saved_content:
             self._drafts[name] = editor_content
         else:
@@ -3318,9 +3710,10 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         self.editor.setReadOnly(False)
         self.editor.set_filename("")
         self.editor.setPlaceholderText("Template content\nSupports {mp:Token} syntax...")
+        self._show_text_editor()
         self.editor.clear()
         self._reset_editor_scroll()
-        self.reference_label.setText("Reference: template: <name>")
+        self._set_template_reference()
         self.refresh_list()
 
     def clear_all_state(self):
@@ -3334,9 +3727,10 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         self.editor.setReadOnly(False)
         self.editor.set_filename("")
         self.editor.setPlaceholderText("Template content\nSupports {mp:Token} syntax...")
+        self._show_text_editor()
         self.editor.clear()
         self._reset_editor_scroll()
-        self.reference_label.setText("Reference: template: <name>")
+        self._set_template_reference()
         self.refresh_list()
 
     def mark_unsaved_changes(self, current_content: str):
@@ -3365,7 +3759,7 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
             if name == self._current_template:
                 self._original_content = content
                 self._has_unsaved_changes = False
-                self.reference_label.setText(f"Reference: template: {name}")
+                self._set_template_reference(name)
             self._drafts.pop(name, None)
         self.refresh_list()
         if changed:
@@ -3403,8 +3797,9 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
                         self._current_template = None
                         self._has_unsaved_changes = False
                         self._original_content = ""
+                        self._show_text_editor()
                         self.editor.clear()
-                        self.reference_label.setText("Reference: template: <name>")
+                        self._set_template_reference()
                     self.refresh_list()
                     self.templates_changed.emit()
 
@@ -3420,8 +3815,9 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
             self._current_template = None
             self._has_unsaved_changes = False
             self._original_content = ""
+            self._show_text_editor()
             self.editor.clear()
-            self.reference_label.setText("Reference: template: <name>")
+            self._set_template_reference()
         self.refresh_list()
         self.templates_changed.emit()
 
@@ -3463,13 +3859,14 @@ class CustomTokensPanel(QFrame):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(8)
 
-        self._header_label = QLabel("CUSTOM TOKENS")
+        self._header_label = QLabel("Custom tokens", self)
         self._header_label.setProperty("class", "panelHeader")
         self._header_label.setToolTip("Global tokens available across all projects")
-        layout.addWidget(self._header_label)
+        self._header_label.hide()
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter = splitter
+        splitter.setChildrenCollapsible(False)
 
         left_widget = QWidget()
         left_layout = QVBoxLayout(left_widget)
@@ -3498,6 +3895,7 @@ class CustomTokensPanel(QFrame):
             indent_size=4,
             placeholder="Token value",
         )
+        self.editor.setMinimumWidth(160)
         self.editor.textChanged.connect(self._track_unsaved_changes)
         right_layout.addWidget(self.editor, 1)
 
@@ -3507,7 +3905,7 @@ class CustomTokensPanel(QFrame):
         footer_layout.addWidget(self.reference_label)
         footer_layout.addStretch()
 
-        toggle_label = QLabel("Python Token")
+        toggle_label = QLabel("Python token")
         toggle_label.setToolTip(
             "Single line = expression, multi-line = block."
         )
@@ -3637,7 +4035,7 @@ result = "-".join(words)
                 self.token_list.addItem(item)
                 self.token_list.setItemWidget(item, widget)
                 self.token_list.setCurrentItem(item)
-                QTimer.singleShot(50, widget.focus_edit)
+                widget.focus_edit()
             else:
                 token_state = None
                 if name == self._current_token and self._has_unsaved_changes:
@@ -3676,7 +4074,7 @@ result = "-".join(words)
             self.token_list.addItem(item)
             self.token_list.setItemWidget(item, widget)
             self.token_list.setCurrentItem(item)
-            QTimer.singleShot(50, widget.focus_edit)
+            widget.focus_edit()
 
         add_item = QListWidgetItem()
         add_widget = AddTemplateButton(show_folder_button=False)
@@ -3701,9 +4099,7 @@ result = "-".join(words)
     def _finalize_pending_click(self):
         if self._click_timer.isActive():
             self._click_timer.stop()
-        if self._pending_click_name:
-            self._load_token(self._pending_click_name)
-            self._pending_click_name = None
+        self._process_single_click()
         self._mouse_click_in_progress = False
 
     def _on_current_item_changed(self, current, previous):
@@ -3731,9 +4127,10 @@ result = "-".join(words)
                 self._click_timer.start()
 
     def _process_single_click(self):
-        if self._pending_click_name:
-            self._load_token(self._pending_click_name)
+        name = self._pending_click_name
         self._pending_click_name = None
+        if name:
+            self._load_token(name)
 
     def _on_item_double_clicked(self, item: QListWidgetItem):
         self._click_timer.stop()
@@ -4054,17 +4451,21 @@ class SegmentedControl(QFrame):
         self.setObjectName("segmentedControl")
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(2, 2, 2, 2)
-        layout.setSpacing(2)
+        layout.setContentsMargins(8, 2, 8, 2)
+        layout.setSpacing(8)
 
         self.buttons = []
         for i, label in enumerate(labels):
             btn = QPushButton(label)
             btn.setProperty("class", "segmentButton")
             btn.setCheckable(True)
+            btn.setAutoDefault(False)
+            btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
             btn.clicked.connect(lambda checked, idx=i: self._on_button_clicked(idx))
             layout.addWidget(btn)
             self.buttons.append(btn)
+
+        layout.addStretch(1)
 
         if self.buttons:
             self.buttons[0].setChecked(True)

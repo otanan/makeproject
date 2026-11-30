@@ -4,10 +4,9 @@ Custom title bar widgets for the MakeProject window.
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen, QMouseEvent
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QWidget
+from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QWidget, QSizePolicy
 
 from .. import __version__
-from ..widgets import ToggleSwitch
 
 
 class WindowButton(QPushButton):
@@ -18,6 +17,8 @@ class WindowButton(QPushButton):
         self.button_type = button_type
         self._hovered = False
         self.setFixedSize(12, 12)
+        self.setAutoDefault(False)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
     def enterEvent(self, event):
         self._hovered = True
@@ -53,7 +54,7 @@ class WindowButton(QPushButton):
 
 
 class TitleBar(QFrame):
-    """Frameless title bar with window controls and theme toggle."""
+    """Compact workspace toolbar with window controls and project context."""
 
     close_clicked = pyqtSignal()
     maximize_clicked = pyqtSignal()
@@ -62,12 +63,14 @@ class TitleBar(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("titleBar")
-        self.setFixedHeight(40)
+        self.setMinimumHeight(48)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._drag_pos = None
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(12, 0, 12, 0)
-        layout.setSpacing(0)
+        layout.setContentsMargins(16, 9, 16, 9)
+        layout.setSpacing(10)
+        self._toolbar_layout = layout
 
         btn_container = QWidget()
         btn_layout = QHBoxLayout(btn_container)
@@ -95,22 +98,24 @@ class TitleBar(QFrame):
 
         layout.addWidget(btn_container)
 
-        layout.addStretch()
+        layout.addSpacing(10)
         self.title_label = QLabel("MakeProject")
         self.title_label.setObjectName("titleLabel")
         self.title_label.setToolTip(f"Version {__version__}")
         layout.addWidget(self.title_label)
-        layout.addStretch()
+        self.context_label = QLabel()
+        self.context_label.setObjectName("titleContext")
+        self.context_label.setProperty("class", "muted")
+        self.context_label.setMinimumWidth(0)
+        self.context_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self.context_label, 1)
 
-        self.dark_mode_label = QLabel("Dark Mode")
-        self.dark_mode_label.setObjectName("darkModeLabel")
-        layout.addWidget(self.dark_mode_label)
+    def set_project_name(self, name):
+        self.context_label.setText(f"/ {name}" if name else "")
+        self.context_label.setToolTip(name or "")
 
-        layout.addSpacing(6)
-
-        self.dark_mode_toggle = ToggleSwitch(checked=True)
-        self.dark_mode_toggle.setToolTip("Toggle dark/light mode")
-        layout.addWidget(self.dark_mode_toggle)
+    def add_toolbar_widget(self, widget):
+        self._toolbar_layout.addWidget(widget)
 
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -141,12 +146,13 @@ class DialogTitleBar(QFrame):
     def __init__(self, title: str = "", parent=None):
         super().__init__(parent)
         self.setObjectName("dialogTitleBar")
-        self.setFixedHeight(40)
+        self.setMinimumHeight(44)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._drag_pos = None
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(12, 0, 12, 0)
-        layout.setSpacing(0)
+        layout.setContentsMargins(16, 10, 16, 10)
+        layout.setSpacing(16)
 
         # Window control button (just close for dialogs)
         btn_container = QWidget()
@@ -162,8 +168,7 @@ class DialogTitleBar(QFrame):
         btn_layout.addWidget(self.close_btn)
         layout.addWidget(btn_container)
 
-        # Title in center
-        layout.addStretch()
+        # Match the main toolbar's left-aligned hierarchy.
         self.title_label = QLabel(title)
         self.title_label.setObjectName("dialogTitleLabel")
         layout.addWidget(self.title_label)

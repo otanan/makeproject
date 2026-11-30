@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import QApplication
 
 from makeproject import library
 from makeproject.preview import PreviewRequest, PreviewResult
-from makeproject.template_engine import FileNode
+from makeproject.template_engine import FileNode, TokenContext, YAMLParseError, build_file_tree, parse_yaml
 from makeproject.ui.window import MakeProjectWindow, HistoryAction
 from test_library import StorageTestCase
 from test_preview import drain_until
@@ -60,6 +60,23 @@ class WindowTests(StorageTestCase):
         structural.assert_not_called()
         self.window._redo()
         self.assertEqual(field.text(), "Project name")
+
+    def test_hyphenated_keyword_error_keeps_source_line_and_suggests_correction(self):
+        library.save_file_template("typst/proposal.typ", "Proposal content")
+        source = "\n".join([
+            "# ---", "# description: Proposal", "# ---", '- "{mp:title}":',
+            "  - folder: preamble", "    contents:", "      # Existing file template",
+            "      - file-template: typst/proposal.typ",
+        ])
+        data, error = parse_yaml(source)
+        self.assertIsNone(error)
+        with self.assertRaises(YAMLParseError) as caught:
+            build_file_tree(data, TokenContext(title="Demo"))
+        message, line = self.window._describe_yaml_error(caught.exception, source)
+        self.assertEqual(line, 8)
+        self.assertIn('Use "file_template"', message)
+        self.assertIn("(line 8)", message)
+        self.assertNotIn("shorthand folder", message)
 
     def test_yaml_undo_keeps_document_history_and_cursor(self):
         editor = self.window.yaml_editor

@@ -27,6 +27,8 @@ from . import library
 # Binary file extensions that should be copied without token substitution
 BINARY_EXTENSIONS = {
     '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.ico', '.svg',  # Images
+    '.svgz', '.webp', '.tif', '.tiff', '.heic', '.heif', '.jp2', '.jfif',
+    '.icns', '.cur', '.tga', '.wbmp', '.pbm', '.pgm', '.ppm', '.xbm', '.xpm',
     '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',  # Documents
     '.zip', '.tar', '.gz', '.bz2', '.7z', '.rar',  # Archives
     '.mp3', '.mp4', '.avi', '.mov', '.wav', '.flac',  # Media
@@ -395,10 +397,14 @@ def _decorate_template_error(
     template_line = None
 
     token_match = re.search(r'Unknown token "([^"]+)"', message)
+    keyword_match = re.search(r'Unknown keyword "([^"]+)"', message)
     if token_match:
         token_name = token_match.group(1)
         template_line = _find_token_line_in_text(template_text, token_name)
         message = f'Unknown token "{token_name}" in {template_kind} "{template_name}".'
+    elif keyword_match:
+        template_line = _find_key_line_in_text(template_text, keyword_match.group(1))
+        message += f' In {template_kind} "{template_name}".'
     else:
         shorthand_match = re.search(
             r'Invalid shorthand folder for "([^"]+)"',
@@ -989,6 +995,14 @@ def _process_file_item(
     if not isinstance(item, dict):
         return []
 
+    # These common misspellings otherwise look like shorthand folder names,
+    # producing an unrelated folder error before the referenced file is read.
+    for key in ("file-template", "folder-template", "project-template"):
+        if key in item and not (len(item) == 1 and isinstance(item[key], list)):
+            raise YAMLParseError(
+                f'Unknown keyword "{key}". Use "{key.replace("-", "_")}" (with an underscore).'
+            )
+
     if 'project_template' in item:
         template_name = substitute_tokens(
             _normalize_token_value(item['project_template']),
@@ -1266,6 +1280,10 @@ def generate_project(
 DEFAULT_YAML = '''# ---
 # description: Template description shown as tooltip.
 # fields:
+#   - token: email
+#     label: Contact Email
+#     placeholder: you@example.com
+#     default: you@example.com
 #   - token: due_date
 #     label: Due Date
 #     placeholder: YYYY-MM-DD
@@ -1273,6 +1291,7 @@ DEFAULT_YAML = '''# ---
 # Example project template.
 # Each item is either a file or a folder in the project.
 # Tokens use {mp:token} and are case-insensitive.
+# Inline Python uses {mp.py: expression} and inserts the expression's result.
 #
 # Explicit syntax:
 # - file: filename for a generated file
@@ -1288,11 +1307,19 @@ DEFAULT_YAML = '''# ---
     # {mp:title}
     ## Contact
     {mp:email}
+
+    ## Inline Python example
+    2 + 3 = {mp.py: 2 + 3}
     
 - folder: src
   contents:
     - file: main.py
-      template: main.py
+      content: |
+        def main():
+            print("Hello, world!")
+
+        if __name__ == "__main__":
+            main()
     - folder: tests
 
 # Implicit syntax (folder name as the key, list of contents as the value):

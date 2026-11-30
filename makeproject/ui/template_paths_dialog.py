@@ -20,13 +20,17 @@ from PyQt6.QtWidgets import (
     QStackedWidget,
     QWidget,
     QSpinBox,
+    QComboBox,
+    QSizeGrip,
 )
 
-from .dialog_utils import style_default_dialog_button
+from .dialog_utils import style_default_dialog_button, style_settings_form
 from .editors import CodeEditor
 from .panels import SegmentedControl
 from .title_bar import DialogTitleBar
 from ..highlighter import PythonHighlighter
+from ..styles import get_code_font
+from ..appearance import APPEARANCE_MODES, resolve_dark_mode
 from .. import library
 
 
@@ -35,6 +39,8 @@ class TemplatePathsDialog(QDialog):
 
     ui_font_size_changed = pyqtSignal(int)
     editor_font_size_changed = pyqtSignal(int)
+    dark_mode_changed = pyqtSignal(bool)
+    appearance_mode_changed = pyqtSignal(str)
 
     def __init__(
         self,
@@ -53,15 +59,29 @@ class TemplatePathsDialog(QDialog):
         editor_font_size: int,
         dark_mode: bool = True,
         parent=None,
+        appearance_mode: str | None = None,
     ):
         super().__init__(parent)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setModal(True)
-        self.setMinimumSize(760, 420)
+        self.setMinimumSize(680, 460)
+        screen = parent.screen() if parent is not None else self.screen()
+        available = screen.availableGeometry() if screen is not None else None
+        width, height = 1064, 700
+        if available is not None:
+            width = min(width, max(self.minimumWidth(), available.width() - 40))
+            height = min(height, max(self.minimumHeight(), available.height() - 40))
+        self.resize(width, height)
+        self.setWindowTitle("Settings")
 
         self._initial_ui_font_size = ui_font_size
         self._initial_editor_font_size = editor_font_size
+        self._initial_dark_mode = dark_mode
+        if appearance_mode not in APPEARANCE_MODES:
+            appearance_mode = "dark" if dark_mode else "light"
+        self._initial_appearance_mode = appearance_mode
+        self._resolved_dark_mode = dark_mode
 
         self._project_input = QLineEdit()
         self._project_input.setText(str(project_path))
@@ -95,18 +115,18 @@ class TemplatePathsDialog(QDialog):
             self._generation_input.sizePolicy().verticalPolicy(),
         )
 
-        project_browse = QPushButton("Browse...")
+        project_browse = QPushButton("Browse…")
         project_browse.clicked.connect(lambda: self._browse_folder(self._project_input))
 
-        file_browse = QPushButton("Browse...")
+        file_browse = QPushButton("Browse…")
         file_browse.clicked.connect(lambda: self._browse_folder(self._file_input))
 
-        tokens_browse = QPushButton("Browse...")
+        tokens_browse = QPushButton("Browse…")
         tokens_browse.clicked.connect(
             lambda: self._browse_file(self._custom_tokens_input)
         )
 
-        generation_browse = QPushButton("Browse...")
+        generation_browse = QPushButton("Browse…")
         generation_browse.clicked.connect(
             lambda: self._browse_folder(self._generation_input)
         )
@@ -128,26 +148,26 @@ class TemplatePathsDialog(QDialog):
         generation_row.addWidget(generation_browse)
 
         form = QFormLayout()
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
-        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        form.addRow("Project templates:", project_row)
-        form.addRow("File templates:", file_row)
-        form.addRow("Custom tokens file:", tokens_row)
-        form.addRow("Project generation folder:", generation_row)
+        form.addRow("Project templates", project_row)
+        form.addRow("File templates", file_row)
+        form.addRow("Custom tokens", tokens_row)
+        form.addRow("Generate projects in", generation_row)
+        style_settings_form(form)
 
         hint = QLabel("Leave a path blank to use the default location.")
         hint.setWordWrap(True)
         hint.setProperty("class", "muted")
 
         self._move_checkbox = QCheckBox(
-            "Move existing templates/tokens to the new location"
+            "Move existing templates and tokens to the new locations"
         )
         self._move_checkbox.setChecked(True)
 
         template_page = QWidget()
+        template_page.setObjectName("settingsPage")
         template_layout = QVBoxLayout(template_page)
         template_layout.setContentsMargins(0, 0, 0, 0)
-        template_layout.setSpacing(8)
+        template_layout.setSpacing(12)
         template_layout.addLayout(form)
         template_layout.addWidget(hint)
         template_layout.addWidget(self._move_checkbox)
@@ -163,7 +183,7 @@ class TemplatePathsDialog(QDialog):
             self._python_interpreter_input.sizePolicy().verticalPolicy(),
         )
 
-        python_browse = QPushButton("Browse...")
+        python_browse = QPushButton("Browse…")
         python_browse.clicked.connect(
             lambda: self._browse_python_interpreter(self._python_interpreter_input)
         )
@@ -173,17 +193,14 @@ class TemplatePathsDialog(QDialog):
         python_row.addWidget(python_browse)
 
         python_form = QFormLayout()
-        python_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
-        python_form.setFieldGrowthPolicy(
-            QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow
-        )
-        python_form.addRow("Python interpreter:", python_row)
+        python_form.addRow("Python interpreter", python_row)
+        style_settings_form(python_form)
 
         python_hint = QLabel("Leave blank to use the app's Python interpreter.")
         python_hint.setWordWrap(True)
         python_hint.setProperty("class", "muted")
 
-        preamble_label = QLabel("Python Preamble:")
+        preamble_label = QLabel("Python preamble")
         self._python_preamble_editor = CodeEditor(
             indent_size=4,
             placeholder=("""# Runs before every Python token
@@ -192,13 +209,16 @@ y = 3
 def f(x):
     return x + y
     
-# Then writing "{{mp.py:f(2)}}" in a template will replace the token with "5".
+# Then writing "{mp.py:f(2)}" in a template will replace the token with "5".
 """
 
             ),
             highlighter_cls=PythonHighlighter,
             dark_mode=dark_mode,
         )
+        self._python_preamble_editor.setObjectName("settingsPreamble")
+        self._python_preamble_editor.set_dark_mode(dark_mode)
+        self._python_preamble_editor.setFont(get_code_font(editor_font_size))
         self._python_preamble_editor.setPlainText(python_preamble or "")
         self._python_preamble_editor.setMinimumHeight(180)
 
@@ -209,9 +229,10 @@ def f(x):
         preamble_hint.setProperty("class", "muted")
 
         python_page = QWidget()
+        python_page.setObjectName("settingsPage")
         python_layout = QVBoxLayout(python_page)
         python_layout.setContentsMargins(0, 0, 0, 0)
-        python_layout.setSpacing(8)
+        python_layout.setSpacing(12)
         python_layout.addLayout(python_form)
         python_layout.addWidget(python_hint)
         python_layout.addWidget(preamble_label)
@@ -219,6 +240,15 @@ def f(x):
         python_layout.addWidget(preamble_hint)
 
         # --- General Page ---
+        self._appearance_combo = QComboBox()
+        self._appearance_combo.addItem("System", "system")
+        self._appearance_combo.addItem("Light", "light")
+        self._appearance_combo.addItem("Dark", "dark")
+        self._appearance_combo.setCurrentIndex(self._appearance_combo.findData(appearance_mode))
+        self._appearance_combo.setToolTip("System follows your Mac's current light or dark appearance.")
+        self._appearance_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self._appearance_combo.currentIndexChanged.connect(self._on_appearance_changed)
+
         self._ui_font_size_spinbox = QSpinBox()
         self._ui_font_size_spinbox.setRange(8, 36)
         self._ui_font_size_spinbox.setValue(ui_font_size)
@@ -234,33 +264,35 @@ def f(x):
         self._editor_font_size_spinbox.valueChanged.connect(self._on_editor_font_size_changed)
 
         general_form = QFormLayout()
-        general_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
-        general_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        general_form.addRow("UI font size:", self._ui_font_size_spinbox)
-        general_form.addRow("Editor font size:", self._editor_font_size_spinbox)
+        general_form.addRow("Appearance", self._appearance_combo)
+        general_form.addRow("Interface font size", self._ui_font_size_spinbox)
+        general_form.addRow("Editor font size", self._editor_font_size_spinbox)
+        style_settings_form(general_form)
+        general_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
 
         ui_hint = QLabel(
-            "UI font size affects labels, buttons, lists, and other interface elements."
+            "Interface size adjusts labels, buttons, and file trees."
         )
         ui_hint.setWordWrap(True)
         ui_hint.setProperty("class", "muted")
 
         editor_hint = QLabel(
-            "Editor font size affects the YAML editor and file template editor."
+            "Editor size adjusts source text and previews."
         )
         editor_hint.setWordWrap(True)
         editor_hint.setProperty("class", "muted")
 
         shortcut_label = QLabel(
-            "Tip: Use Cmd + and Cmd - (or Ctrl on Windows/Linux) to quickly adjust editor font size."
+            "Use ⌘+ and ⌘− to adjust editor size while you work."
         )
         shortcut_label.setWordWrap(True)
         shortcut_label.setProperty("class", "muted")
 
         general_page = QWidget()
+        general_page.setObjectName("settingsPage")
         general_layout = QVBoxLayout(general_page)
         general_layout.setContentsMargins(0, 0, 0, 0)
-        general_layout.setSpacing(8)
+        general_layout.setSpacing(12)
         general_layout.addLayout(general_form)
         general_layout.addWidget(ui_hint)
         general_layout.addWidget(editor_hint)
@@ -268,7 +300,7 @@ def f(x):
         general_layout.addWidget(shortcut_label)
         general_layout.addStretch(1)
 
-        tabs = SegmentedControl(["General", "Template Locations", "Python Settings"])
+        tabs = SegmentedControl(["General", "Template locations", "Python"])
         self._tabs = tabs
 
         stacked = QStackedWidget()
@@ -286,7 +318,9 @@ def f(x):
         buttons.rejected.connect(self.reject)
         ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
         if ok_button:
-            style_default_dialog_button(ok_button)
+            ok_button.setText("Done")
+        for button in (project_browse, file_browse, tokens_browse, generation_browse, python_browse):
+            button.setAutoDefault(False)
 
         # Container widget that will receive QDialog styling
         container = QWidget()
@@ -303,11 +337,15 @@ def f(x):
 
         # Content area with margins
         content = QVBoxLayout()
-        content.setContentsMargins(20, 16, 20, 16)
-        content.setSpacing(12)
+        content.setContentsMargins(20, 12, 20, 16)
+        content.setSpacing(18)
         content.addWidget(tabs)
         content.addWidget(stacked, 1)
-        content.addWidget(buttons)
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 0, 0, 0)
+        footer.addWidget(buttons, 1)
+        footer.addWidget(QSizeGrip(self), 0, Qt.AlignmentFlag.AlignBottom)
+        content.addLayout(footer)
 
         container_layout.addLayout(content)
 
@@ -315,13 +353,17 @@ def f(x):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(container)
+        # Cocoa assigns QDialogButtonBox defaults when it joins the dialog;
+        # restore the explicit action after parenting is complete.
+        if ok_button:
+            style_default_dialog_button(ok_button)
 
     def _browse_folder(self, target: QLineEdit):
         start_dir = target.text().strip()
         if not start_dir:
             start_dir = str(Path.home())
         selected = QFileDialog.getExistingDirectory(
-            self, "Choose Folder", start_dir
+            self, "Choose folder", start_dir
         )
         if selected:
             target.setText(selected)
@@ -332,7 +374,7 @@ def f(x):
             start_path = str(Path.home())
         selected, _ = QFileDialog.getSaveFileName(
             self,
-            "Choose File",
+            "Choose file",
             start_path,
             "YAML Files (*.yaml *.yml);;All Files (*)",
         )
@@ -345,7 +387,7 @@ def f(x):
             start_path = str(Path.home())
         selected, _ = QFileDialog.getOpenFileName(
             self,
-            "Choose Python Interpreter",
+            "Choose Python interpreter",
             start_path,
             "All Files (*)",
         )
@@ -385,8 +427,32 @@ def f(x):
     def editor_font_size_was_changed(self) -> bool:
         return self._editor_font_size_spinbox.value() != self._initial_editor_font_size
 
+    def dark_mode(self) -> bool:
+        return self._resolved_dark_mode
+
+    def dark_mode_was_changed(self) -> bool:
+        return self.dark_mode() != self._initial_dark_mode
+
+    def appearance_mode(self) -> str:
+        return self._appearance_combo.currentData()
+
+    def appearance_mode_was_changed(self) -> bool:
+        return self.appearance_mode() != self._initial_appearance_mode
+
+    def set_resolved_dark_mode(self, dark_mode: bool):
+        """Update the preamble when System appearance changes while Settings is open."""
+        self._resolved_dark_mode = dark_mode
+        self._python_preamble_editor.set_dark_mode(dark_mode)
+
+    def _on_appearance_changed(self, _index: int):
+        dark_mode = resolve_dark_mode(self.appearance_mode())
+        self.set_resolved_dark_mode(dark_mode)
+        self.appearance_mode_changed.emit(self.appearance_mode())
+        self.dark_mode_changed.emit(dark_mode)
+
     def _on_ui_font_size_changed(self, value: int):
         self.ui_font_size_changed.emit(value)
 
     def _on_editor_font_size_changed(self, value: int):
+        self._python_preamble_editor.setFont(get_code_font(value))
         self.editor_font_size_changed.emit(value)

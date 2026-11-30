@@ -2,17 +2,37 @@
 
 import sys
 import re
+from math import ceil, floor
 
-from PyQt6.QtCore import QEvent, QModelIndex, QObject, QSize, Qt, QTimer
+from PyQt6.QtCore import QEvent, QModelIndex, QObject, QRect, QSize, Qt, QTimer
 from PyQt6.QtGui import QPalette, QStandardItem, QStandardItemModel, QTextCursor
 from PyQt6.QtWidgets import QApplication, QCompleter, QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
 from ..completion import get_completions
+from ..styles import theme_colors
 from .completion_context import YamlScalarContext
 
 
 ITEM_ROLE = Qt.ItemDataRole.UserRole
 DETAIL_ROLE = Qt.ItemDataRole.UserRole + 1
+POPUP_LINE_GAP = 4
+
+
+def _popup_geometry(line, preferred_size, available):
+    """Place a popup beside a visual line using logical screen coordinates."""
+    below_top = max(available.top(), line.bottom() + 1 + POPUP_LINE_GAP)
+    above_bottom = min(available.bottom() + 1, line.top() - POPUP_LINE_GAP)
+    below = max(0, available.bottom() + 1 - below_top)
+    above = max(0, above_bottom - available.top())
+    desired_height = preferred_size.height()
+    use_below = below >= desired_height or below >= above
+    height = min(desired_height, below if use_below else above)
+    width = min(preferred_size.width(), available.width())
+    if height <= 0 or width <= 0:
+        return QRect()
+    left = min(max(line.left(), available.left()), available.right() + 1 - width)
+    top = below_top if use_below else above_bottom - height
+    return QRect(left, top, width, height)
 
 
 class CompletionDelegate(QStyledItemDelegate):
@@ -53,6 +73,8 @@ class EditorCompletion(QObject):
         self._result = None
         self._anchor = None
         self._updating = False
+        self._user_editing = False
+        self._items = ()
         self._separate_next_edit = False
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -69,16 +91,17 @@ class EditorCompletion(QObject):
         self.popup.setObjectName("completionPopup")
         self.popup.setItemDelegate(CompletionDelegate(self.popup))
         self.popup.setUniformItemSizes(True)
+        self.popup.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         # Installed after QCompleter so explicit keys never become document edits.
         editor.installEventFilter(self)
         self.viewport.installEventFilter(self)
         self.popup.installEventFilter(self)
         # Document signals also fire when the editor's widget signals are
         # blocked while switching project templates.
-        editor.document().contentsChanged.connect(self.hide)
+        editor.document().contentsChanged.connect(self._document_changed)
         editor.cursorPositionChanged.connect(self._cursor_changed)
-        editor.verticalScrollBar().valueChanged.connect(self.hide)
-        editor.horizontalScrollBar().valueChanged.connect(self.hide)
+        editor.verticalScrollBar().valueChanged.connect(self._scroll_changed)
+        editor.horizontalScrollBar().valueChanged.connect(self._scroll_changed)
         self.set_dark_mode(editor._dark_mode)
 
     @staticmethod
@@ -122,7 +145,8 @@ class EditorCompletion(QObject):
                         self.popup.setCurrentIndex(index)
                         self.popup.scrollTo(index)
                 return True
-            if event_type == QEvent.Type.KeyPress and self.popup.isVisible() and not plain:
+            if (event_type == QEvent.Type.KeyPress and self.popup.isVisible() and not plain
+                    and not self._is_text_edit(event) and not self._is_modifier_key(event)):
                 self.hide()
                 if watched is self.popup:
                     QApplication.sendEvent(self.editor, event)
@@ -137,42 +161,74 @@ class EditorCompletion(QObject):
         return super().eventFilter(watched, event)
 
     def begin_user_edit(self, event):
-        """Keep the next typed edit separate from the accepted completion."""
-        if not self._separate_next_edit or self.editor.isReadOnly():
+        """Keep suggestions open during typing and preserve undo boundaries."""
+        self._user_editing = not self.editor.isReadOnly() and self._is_text_edit(event)
+        if not self._separate_next_edit or not self._user_editing:
             return None
-        if event.type() == QEvent.Type.InputMethod:
-            changes_text = bool(event.commitString())
-        else:
-            changes_text = (
-                not event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)
-                and ((event.text() and event.text().isprintable())
-                     or event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete))
-            )
-        if not changes_text:
+        if event.type() == QEvent.Type.InputMethod and not event.commitString():
             return None
         self._separate_next_edit = False
         cursor = self.editor.textCursor()
         cursor.beginEditBlock()
         return cursor
 
+    @staticmethod
+    def _is_text_edit(event):
+        if event.type() == QEvent.Type.InputMethod:
+            return bool(event.commitString() or event.preeditString())
+        return bool(
+            not event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)
+            and ((event.text() and event.text().isprintable())
+                 or event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete))
+        )
+
+    @staticmethod
+    def _is_modifier_key(event):
+        return event.key() in (
+            Qt.Key.Key_Shift, Qt.Key.Key_Control, Qt.Key.Key_Meta,
+            Qt.Key.Key_Alt, Qt.Key.Key_AltGr, Qt.Key.Key_CapsLock,
+        )
+
     def after_key(self, event):
+        self._user_editing = False
         if self.editor.isReadOnly():
+            return
+        if self._is_modifier_key(event):
             return
         # Shortcuts, navigation, and completion acceptance must not reopen it.
         if event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
             self.hide()
             return
-        if (event.text() and event.text().isprintable()) or event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
-            self._timer.start(120)
+        if self._is_text_edit(event):
+            self._refresh_after_edit()
         else:
             self.hide()
 
     def after_input_method(self, event):
+        self._user_editing = False
         if event.commitString() and not self.editor.isReadOnly():
+            self._refresh_after_edit()
+
+    def _refresh_after_edit(self):
+        # The initial suggestion is delayed, but an open popup follows typing
+        # immediately. Hiding it between edits makes the native window flash.
+        if self.popup.isVisible():
+            self.show()
+        else:
             self._timer.start(120)
 
+    def _document_changed(self):
+        if self._user_editing:
+            self._anchor = None
+        else:
+            self.hide()
+
     def _cursor_changed(self):
-        if not self._updating:
+        if not self._updating and not self._user_editing:
+            self.hide()
+
+    def _scroll_changed(self):
+        if not self._user_editing:
             self.hide()
 
     def hide(self, *_args):
@@ -180,6 +236,37 @@ class EditorCompletion(QObject):
         self.popup.hide()
         self._result = None
         self._anchor = None
+
+    def _visual_line_rect(self):
+        """Include the full visual line, not only a possibly shorter cursor."""
+        rect = self.editor.cursorRect()
+        cursor = self.editor.textCursor()
+        block = cursor.block()
+        line = block.layout().lineForTextPosition(cursor.positionInBlock())
+        if line.isValid():
+            block_top = self.editor.blockBoundingGeometry(block).translated(self.editor.contentOffset()).top()
+            top = floor(block_top + line.y())
+            bottom = ceil(block_top + line.y() + line.height()) - 1
+            rect.setTop(min(rect.top(), top))
+            rect.setBottom(max(rect.bottom(), bottom))
+        return rect
+
+    def _position_popup(self):
+        if not self.popup.isVisible() or self._result is None:
+            return
+        line = self._visual_line_rect()
+        global_line = QRect(self.viewport.mapToGlobal(line.topLeft()), line.size())
+        screen = QApplication.screenAt(global_line.center()) or self.editor.screen()
+        margins = self.popup.contentsMargins()
+        border = max(2 * self.popup.frameWidth(), margins.top() + margins.bottom())
+        rows = min(self.completer.maxVisibleItems(), self.model.rowCount())
+        row_height = max(1, self.popup.sizeHintForRow(0))
+        preferred = QSize(min(500, max(300, self.viewport.width())), rows * row_height + border)
+        geometry = _popup_geometry(global_line, preferred, screen.availableGeometry())
+        if geometry.isEmpty():
+            self.hide()
+            return
+        self.popup.setGeometry(geometry)
 
     def show(self, *, manual=False):
         self._timer.stop()
@@ -232,24 +319,53 @@ class EditorCompletion(QObject):
         if not items:
             self.hide()
             return
+        selected = self.popup.currentIndex().data(ITEM_ROLE) if self.popup.isVisible() else None
+        scroll_position = self.popup.verticalScrollBar().value()
         self._result = result
         self._anchor = (self.editor.document().revision(), cursor.position(), cursor.block().position(), line)
         self._updating = True
         try:
-            self.model.clear()
-            for item in items:
-                row = QStandardItem(item.label)
-                row.setData(item, ITEM_ROLE)
-                row.setData(item.detail, DETAIL_ROLE)
-                row.setToolTip(item.detail)
-                self.model.appendRow(row)
-            self.completer.setCompletionPrefix("")
-            rect = self.editor.cursorRect()
-            rect.setWidth(min(500, max(300, self.editor.viewport().width())))
-            self.completer.complete(rect)
-            self.popup.setCurrentIndex(self.completer.completionModel().index(0, 0))
+            self._update_items(items)
+            if not self.popup.isVisible():
+                line_rect = self._visual_line_rect()
+                # cursorRect() is relative to the viewport. QCompleter expects
+                # editor coordinates, including its gutter and padding.
+                rect = QRect(self.viewport.mapTo(self.editor, line_rect.topLeft()), line_rect.size())
+                rect.adjust(0, -POPUP_LINE_GAP, 0, POPUP_LINE_GAP)
+                rect.setWidth(min(500, max(300, self.editor.viewport().width())))
+                self.completer.complete(rect)
+            self._position_popup()
+            # Native popup geometry may settle after the initial Show event.
+            QTimer.singleShot(0, self._position_popup)
+            row = items.index(selected) if selected in items else 0
+            index = self.completer.completionModel().index(row, 0)
+            self.popup.setCurrentIndex(index)
+            self.popup.verticalScrollBar().setValue(scroll_position)
+            self.popup.scrollTo(index)
         finally:
             self._updating = False
+
+    def _update_items(self, items):
+        """Replace changed rows without exposing an empty model to QCompleter."""
+        items = tuple(items)
+        if items == self._items:
+            return
+        for index, item in enumerate(items):
+            if index < len(self._items) and self._items[index] == item:
+                continue
+            row = self.model.item(index)
+            append = row is None
+            if append:
+                row = QStandardItem()
+            row.setText(item.label)
+            row.setData(item, ITEM_ROLE)
+            row.setData(item.detail, DETAIL_ROLE)
+            row.setToolTip(item.detail)
+            if append:
+                self.model.appendRow(row)
+        if self.model.rowCount() > len(items):
+            self.model.removeRows(len(items), self.model.rowCount() - len(items))
+        self._items = items
 
     def _activate(self, index):
         result, anchor = self._result, self._anchor
@@ -281,10 +397,11 @@ class EditorCompletion(QObject):
             self._timer.start(0)
 
     def set_dark_mode(self, dark_mode):
-        background = "#252536" if dark_mode else "#FFFFFF"
-        foreground = "#CDD6F4" if dark_mode else "#1A1A2E"
-        border = "#45475A" if dark_mode else "#D1D5DB"
-        selected = "#23514E" if dark_mode else "#CCF3EB"
+        colors = theme_colors(dark_mode)
+        background = colors["sidebar"]
+        foreground = colors["text"]
+        border = colors["border"]
+        selected = colors["selection"]
         self.popup.setStyleSheet(
             f"QListView {{ background: {background}; color: {foreground}; border: 1px solid {border};"
             f"selection-background-color: {selected}; selection-color: {foreground}; padding: 3px; }}"

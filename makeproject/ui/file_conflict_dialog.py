@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import (
     QCheckBox,
 )
 
-from .dialog_utils import style_default_dialog_button
+from .dialog_utils import style_default_dialog_button, style_dialog_message
 from .title_bar import DialogTitleBar
 
 
@@ -46,7 +46,7 @@ class FileConflictDialog(QDialog):
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setModal(True)
-        self.setMinimumWidth(450)
+        self.setMinimumWidth(420)
         self._choice = self.Choice.CANCEL
         self._is_folder = is_folder
 
@@ -55,12 +55,13 @@ class FileConflictDialog(QDialog):
         container.setObjectName("dialogContainer")
 
         # Create custom title bar
-        title_text = "Folder Conflict" if is_folder else "File Conflict"
+        title_text = "Folder conflict" if is_folder else "File conflict"
+        self.setWindowTitle(title_text)
         title_bar = DialogTitleBar(title_text, container)
         title_bar.close_clicked.connect(self.reject)
 
         title = QLabel(f'"{path}" already exists.')
-        title.setWordWrap(True)
+        style_dialog_message(title)
 
         item_type = "folder" if is_folder else "file"
         subtitle = QLabel(f"Choose what to do with this {item_type}.")
@@ -73,7 +74,7 @@ class FileConflictDialog(QDialog):
 
         # Create buttons based on conflict type
         self.overwrite_button = QPushButton("Overwrite")
-        self.cancel_button = QPushButton("Cancel (Esc)")
+        self.cancel_button = QPushButton("Cancel")
 
         self.overwrite_button.setProperty("class", "dangerButton")
         self.cancel_button.setProperty("class", "cancelButton")
@@ -103,7 +104,7 @@ class FileConflictDialog(QDialog):
             button_row.addWidget(self.skip_button)
         else:
             # File conflict: add Keep Both button
-            self.keep_button = QPushButton("Keep Both")
+            self.keep_button = QPushButton("Keep both")
 
             style_default_dialog_button(self.keep_button)
             self.keep_button.setDefault(True)
@@ -121,11 +122,12 @@ class FileConflictDialog(QDialog):
         container_layout.addWidget(title_bar)
 
         content = QVBoxLayout()
-        content.setContentsMargins(20, 16, 20, 16)
+        content.setContentsMargins(20, 20, 20, 18)
         content.setSpacing(12)
         content.addWidget(title)
         content.addWidget(subtitle)
         content.addWidget(self.apply_to_all_checkbox)
+        content.addSpacing(6)
         content.addLayout(button_row)
 
         container_layout.addLayout(content)
@@ -134,6 +136,7 @@ class FileConflictDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(container)
+        (self.merge_button if is_folder else self.keep_button).setFocus()
 
     def _on_overwrite(self):
         if self.apply_to_all_checkbox.isChecked():

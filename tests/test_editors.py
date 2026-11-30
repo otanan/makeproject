@@ -208,28 +208,28 @@ class EditorTests(unittest.TestCase):
 
     def test_python_hash_inside_string_is_not_comment(self):
         formats = self.formats('x = "# if 12" # comment')
-        self.assertEqual(self.color_at(formats, 7), "#c3e88d")
-        self.assertEqual(self.color_at(formats, 16), "#7f849c")
+        self.assertEqual(self.color_at(formats, 7), "#d4bd8b")
+        self.assertEqual(self.color_at(formats, 16), "#a1a4ad")
 
     def test_highlighting_offsets_after_emoji(self):
         formats = self.formats('"😀"; return 12')
-        self.assertEqual(self.color_at(formats, 6), "#c792ea")
-        self.assertEqual(self.color_at(formats, 13), "#f78c6c")
+        self.assertEqual(self.color_at(formats, 6), "#c5a5d6")
+        self.assertEqual(self.color_at(formats, 13), "#d5a799")
 
     def test_python_multiline_string_state(self):
         self.formats('x = """hello\n# inside\nend"""\nreturn 2')
         block = self.editor.document().findBlockByNumber(1)
-        self.assertEqual(self.color_at(block.layout().formats(), 0), "#c3e88d")
+        self.assertEqual(self.color_at(block.layout().formats(), 0), "#d4bd8b")
         block = self.editor.document().findBlockByNumber(3)
-        self.assertEqual(self.color_at(block.layout().formats(), 0), "#c792ea")
+        self.assertEqual(self.color_at(block.layout().formats(), 0), "#c5a5d6")
 
     def test_template_tokens_in_file_highlighter(self):
         self.editor.set_filename("report.tex")
         self.editor.setPlainText(r"\title{{mp:title}}")
         self.editor._highlighter.rehighlight()
         formats = self.editor.document().firstBlock().layout().formats()
-        self.assertEqual(self.color_at(formats, 1), "#c792ea")
-        self.assertEqual(self.color_at(formats, 8), "#1abc9d")
+        self.assertEqual(self.color_at(formats, 1), "#c5a5d6")
+        self.assertEqual(self.color_at(formats, 8), "#85bcb1")
 
     def test_spaced_python_delimiters_in_typst_file_templates(self):
         self.editor.set_filename("presentation.typ")
@@ -244,8 +244,8 @@ class EditorTests(unittest.TestCase):
                 self.editor.setPlainText(text)
                 self.editor._highlighter.rehighlight()
                 formats = self.editor.document().firstBlock().layout().formats()
-                self.assertEqual(self.color_at(formats, text.index("{")), "#1abc9d")
-                self.assertEqual(self.color_at(formats, text.lower().index("mp.py")), "#1abc9d")
+                self.assertEqual(self.color_at(formats, text.index("{")), "#85bcb1")
+                self.assertEqual(self.color_at(formats, text.lower().index("mp.py")), "#85bcb1")
 
     def test_spaced_text_tokens_in_file_template(self):
         self.editor.set_filename("presentation.typ")
@@ -255,7 +255,7 @@ class EditorTests(unittest.TestCase):
                 self.editor.setPlainText(text)
                 self.editor._highlighter.rehighlight()
                 formats = self.editor.document().firstBlock().layout().formats()
-                self.assertEqual(self.color_at(formats, text.index("title", 8)), "#1abc9d")
+                self.assertEqual(self.color_at(formats, text.index("title", 8)), "#85bcb1")
 
     def test_yaml_spaced_tokens_in_names_and_content(self):
         for text in (
@@ -266,16 +266,16 @@ class EditorTests(unittest.TestCase):
         ):
             with self.subTest(text=text):
                 formats = self.formats(text, YAMLHighlighter)
-                self.assertEqual(self.color_at(formats, text.index("{")), "#1abc9d")
-                self.assertEqual(self.color_at(formats, text.index("title")), "#1abc9d")
+                self.assertEqual(self.color_at(formats, text.index("{")), "#85bcb1")
+                self.assertEqual(self.color_at(formats, text.index("title")), "#85bcb1")
 
     def test_yaml_spaced_inline_python(self):
         for token in ("{ mp.py: 2+3 }", "{\tMP.PY : 2+3\t}"):
             with self.subTest(token=token):
                 text = f'date: "{token}"'
                 formats = self.formats(text, YAMLHighlighter)
-                self.assertEqual(self.color_at(formats, text.index("{")), "#1abc9d")
-                self.assertEqual(self.color_at(formats, text.index("2")), "#f78c6c")
+                self.assertEqual(self.color_at(formats, text.index("{")), "#85bcb1")
+                self.assertEqual(self.color_at(formats, text.index("2")), "#d5a799")
 
     def test_yaml_python_blocks_with_spaced_delimiters(self):
         self.formats("content: |\n  { \tMp.Py }\n  result = 2+3\n  { \t/mP.pY }\n  result = 7", YAMLHighlighter)
@@ -284,12 +284,12 @@ class EditorTests(unittest.TestCase):
             self.assertEqual(document.findBlockByNumber(index).userState(), YAMLHighlighter.PYTHON_BLOCK_STATE)
         closing = document.findBlockByNumber(3)
         self.assertEqual(closing.userState(), 0)
-        self.assertEqual(self.color_at(closing.layout().formats(), 2), "#1abc9d")
+        self.assertEqual(self.color_at(closing.layout().formats(), 2), "#85bcb1")
         self.assertEqual(document.findBlockByNumber(4).userState(), 0)
 
     def test_yaml_highlight_after_unicode(self):
         formats = self.formats('- file: "😀 {mp:title}"', YAMLHighlighter)
-        self.assertEqual(self.color_at(formats, 12), "#1abc9d")
+        self.assertEqual(self.color_at(formats, 12), "#85bcb1")
 
     def test_preamble_enter_obeys_read_only_and_command_enter(self):
         editor = CodeEditor(indent_size=2, placeholder="", preamble_newlines=True)

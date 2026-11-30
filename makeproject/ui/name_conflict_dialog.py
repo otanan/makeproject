@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .dialog_utils import style_default_dialog_button
+from .dialog_utils import style_default_dialog_button, style_dialog_message
 from .title_bar import DialogTitleBar
 
 
@@ -39,7 +39,8 @@ class NameConflictDialog(QDialog):
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setModal(True)
-        self.setMinimumWidth(450)
+        self.setMinimumWidth(420)
+        self.setWindowTitle(f"{item_type.capitalize()} exists")
         self._choice = self.Choice.CANCEL
 
         # Container widget that will receive QDialog styling
@@ -47,18 +48,18 @@ class NameConflictDialog(QDialog):
         container.setObjectName("dialogContainer")
 
         # Create custom title bar
-        title_bar = DialogTitleBar(f"{item_type} Exists", container)
+        title_bar = DialogTitleBar(f"{item_type.capitalize()} exists", container)
         title_bar.close_clicked.connect(self.reject)
 
         title = QLabel(f'"{name}" already exists.')
-        title.setWordWrap(True)
+        style_dialog_message(title)
 
         subtitle = QLabel(f"Choose what to do with this {item_type.lower()}.")
         subtitle.setWordWrap(True)
         subtitle.setProperty("class", "muted")
 
         self.overwrite_button = QPushButton("Overwrite")
-        self.keep_button = QPushButton("Keep Both")
+        self.keep_button = QPushButton("Keep both")
         self.cancel_button = QPushButton("Cancel")
 
         self.overwrite_button.setProperty("class", "dangerButton")
@@ -83,10 +84,11 @@ class NameConflictDialog(QDialog):
         container_layout.addWidget(title_bar)
 
         content = QVBoxLayout()
-        content.setContentsMargins(20, 16, 20, 16)
+        content.setContentsMargins(20, 20, 20, 18)
         content.setSpacing(12)
         content.addWidget(title)
         content.addWidget(subtitle)
+        content.addSpacing(6)
         content.addLayout(button_row)
 
         container_layout.addLayout(content)
@@ -95,6 +97,7 @@ class NameConflictDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(container)
+        self.keep_button.setFocus()
 
     def _on_overwrite(self):
         self._choice = self.Choice.OVERWRITE

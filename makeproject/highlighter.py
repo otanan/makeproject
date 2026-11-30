@@ -11,6 +11,8 @@ from pathlib import Path
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QSyntaxHighlighter, QTextCharFormat, QColor, QFont
 
+from .styles import theme_colors
+
 
 class _UnicodeHighlighter(QSyntaxHighlighter):
     """Translate Python character offsets to Qt's UTF-16 document offsets."""
@@ -43,55 +45,34 @@ class YAMLHighlighter(_UnicodeHighlighter):
     
     def _setup_formats(self):
         """Set up text formats for different syntax elements."""
-        # Color palettes for dark and light modes
-        if self.dark_mode:
-            colors = {
-                'key': '#82AAFF',           # Light blue
-                'file_folder_key': '#C792EA',  # Purple
-                'file_folder_name': '#FFCB6B', # Yellow/gold
-                'string': '#C3E88D',         # Green
-                'number': '#F78C6C',         # Orange
-                'boolean': '#FF5370',        # Red/pink
-                'comment': '#6C7086',        # Muted gray (theme color)
-                'document': '#89DDFF',       # Cyan
-                'token': '#1ABC9D',          # Teal green (accent)
-                'template_key': '#BB80B3',   # Magenta
-            }
-            python_colors = {
-                "keyword": "#C792EA",
-                "builtin": "#82AAFF",
-                "string": "#C3E88D",
-                "number": "#F78C6C",
-                "comment": "#6C7086",
-            }
-        else:
-            colors = {
-                'key': '#0550AE',           # Dark blue
-                'file_folder_key': '#8250DF', # Purple
-                'file_folder_name': '#953800', # Brown/orange
-                'string': '#0A3069',         # Dark blue-gray
-                'number': '#CF222E',         # Red
-                'boolean': '#CF222E',        # Red
-                'comment': '#9CA3AF',        # Gray (theme color)
-                'document': '#0550AE',       # Blue
-                'token': '#0D9488',          # Darker teal for light mode
-                'template_key': '#8250DF',   # Purple
-            }
-            python_colors = {
-                "keyword": "#8250DF",
-                "builtin": "#0550AE",
-                "string": "#0A3069",
-                "number": "#CF222E",
-                "comment": "#9CA3AF",
-            }
-        
+        palette = theme_colors(self.dark_mode)
+        colors = {
+            "key": palette["keyword"],
+            "file_folder_key": palette["keyword"],
+            "file_folder_name": palette["string"],
+            "string": palette["string"],
+            "number": palette["number"],
+            "boolean": palette["keyword"],
+            "comment": palette["muted"],
+            "document": palette["muted"],
+            "token": palette["accent"],
+            "template_key": palette["keyword"],
+        }
+        python_colors = {
+            "keyword": palette["keyword"],
+            "builtin": palette["keyword"],
+            "string": palette["string"],
+            "number": palette["number"],
+            "comment": palette["muted"],
+        }
+
         self.formats = {}
         
         # Regular YAML keys
         self.formats['key'] = self._create_format(colors['key'])
         
         # file/folder/contents keys (special)
-        self.formats['file_folder_key'] = self._create_format(colors['file_folder_key'], bold=True)
+        self.formats['file_folder_key'] = self._create_format(colors['file_folder_key'])
         
         # File/folder names (values after file: or folder:)
         self.formats['file_folder_name'] = self._create_format(colors['file_folder_name'])
@@ -102,7 +83,7 @@ class YAMLHighlighter(_UnicodeHighlighter):
         self.formats['number'] = self._create_format(colors['number'])
 
         # Booleans
-        self.formats['boolean'] = self._create_format(colors['boolean'], bold=True)
+        self.formats['boolean'] = self._create_format(colors['boolean'])
         
         # Comments
         self.formats['comment'] = self._create_format(colors['comment'], italic=True)
@@ -111,13 +92,13 @@ class YAMLHighlighter(_UnicodeHighlighter):
         self.formats['document'] = self._create_format(colors['document'])
         
         # Tokens {mp:...}
-        self.formats['token'] = self._create_format(colors['token'], bold=True)
+        self.formats['token'] = self._create_format(colors['token'])
         
         # template key
-        self.formats['template_key'] = self._create_format(colors['template_key'], bold=True)
+        self.formats['template_key'] = self._create_format(colors['template_key'])
 
         self.python_formats = {
-            "keyword": self._create_format(python_colors["keyword"], bold=True),
+            "keyword": self._create_format(python_colors["keyword"]),
             "builtin": self._create_format(python_colors["builtin"]),
             "string": self._create_format(python_colors["string"]),
             "number": self._create_format(python_colors["number"]),
@@ -453,20 +434,19 @@ class FileTemplateHighlighter(_UnicodeHighlighter):
         self._setup_rules()
 
     def _setup_formats(self):
+        palette = theme_colors(self.dark_mode)
         colors = {
-            "keyword": "#C792EA" if self.dark_mode else "#8250DF",
-            "builtin": "#82AAFF" if self.dark_mode else "#0550AE",
-            "string": "#C3E88D" if self.dark_mode else "#0A3069",
-            "number": "#F78C6C" if self.dark_mode else "#CF222E",
-            "comment": "#7F849C" if self.dark_mode else "#6B7280",
-            "token": "#1ABC9D" if self.dark_mode else "#0D9488",
+            "keyword": palette["keyword"],
+            "builtin": palette["keyword"],
+            "string": palette["string"],
+            "number": palette["number"],
+            "comment": palette["muted"],
+            "token": palette["accent"],
         }
         self.formats = {}
         for name, color in colors.items():
             format = QTextCharFormat()
             format.setForeground(QColor(color))
-            if name in ("keyword", "token"):
-                format.setFontWeight(QFont.Weight.Bold)
             if name == "comment":
                 format.setFontItalic(True)
             self.formats[name] = format
