@@ -6,10 +6,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from unittest.mock import patch
 
 from PyQt6.QtCore import QEvent, QPoint, Qt
+from PyQt6.QtGui import QColor
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from makeproject import library
+from makeproject.constants import Dimensions
+from makeproject.styles import load_qss, theme_colors
 from makeproject.ui.panels import (
     FileTemplatesPanel,
     ProjectTemplatesPanel,
@@ -20,7 +23,7 @@ from makeproject.ui.panels import (
     ROLE_TREE_LAST_CHILD,
 )
 from makeproject.ui.template_items import FolderListItem, TemplateListItem
-from makeproject.ui.tree_rows import TREE_DISCLOSURE_SIZE, TREE_GAP, TREE_INDENT
+from makeproject.ui.tree_rows import TREE_DISCLOSURE_SIZE, TREE_GAP, TREE_INDENT, tree_guide_color
 from test_library import StorageTestCase
 
 
@@ -76,6 +79,97 @@ class GuidedTreeTests(StorageTestCase):
     def refresh(self, panel):
         panel.refresh_list(immediate=True)
         APP.processEvents()
+
+    def guide_sample(self, panel, path):
+        """Sample the actual viewport, including Qt's selection background."""
+        item = self.item(panel, path)
+        widget = panel.template_list.itemWidget(item)
+        depth = item.data(ROLE_TREE_DEPTH)
+        x = Dimensions.LIST_ITEM_BASE_INDENT + TREE_DISCLOSURE_SIZE // 2 + (depth - 1) * TREE_INDENT
+        point = widget.mapTo(panel.template_list.viewport(), QPoint(x, widget.height() // 4))
+        image = panel.template_list.viewport().grab().toImage()
+        scale = image.devicePixelRatio()
+        guide = image.pixelColor(round(point.x() * scale), round(point.y() * scale))
+        background = image.pixelColor(round((point.x() + 5) * scale), round(point.y() * scale))
+        return guide, background
+
+    @staticmethod
+    def contrast_ratio(first, second):
+        def luminance(color):
+            channels = [value / 255 for value in (color.red(), color.green(), color.blue())]
+            channels = [value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+                        for value in channels]
+            return sum(value * weight for value, weight in zip(channels, (0.2126, 0.7152, 0.0722)))
+        light, dark = sorted((luminance(first), luminance(second)), reverse=True)
+        return (light + 0.05) / (dark + 0.05)
+
+    def test_selected_folder_and_file_guides_stay_visible_in_both_libraries_and_themes(self):
+        for save, cls in (
+            (library.save_file_template, FileTemplatesPanel),
+            (library.save_project_template, ProjectTemplatesPanel),
+        ):
+            save("outer/inner/a", "[]")
+            save("outer/z", "[]")
+            panel = self.panel(cls)
+            if isinstance(panel, ProjectTemplatesPanel):
+                # The main window normally acknowledges a loaded project.
+                panel.template_selected.connect(panel.set_current_template)
+            for dark in (False, True):
+                panel.setStyleSheet(load_qss("dark" if dark else "light"))
+                panel.set_dark_mode(dark)
+                for path in ("outer/inner", "outer/inner/a"):
+                    with self.subTest(panel=cls.__name__, dark=dark, path=path):
+                        panel.template_list.setCurrentItem(self.item(panel, path))
+                        APP.processEvents()
+                        self.assertTrue(self.item(panel, path).isSelected())
+                        guide, background = self.guide_sample(panel, path)
+                        self.assertEqual(guide, tree_guide_color(dark, selected=True))
+                        self.assertEqual(background, QColor(theme_colors(dark)["selection"]))
+                        self.assertGreaterEqual(self.contrast_ratio(guide, background), 3)
+
+                        # Refresh recreates row widgets; retained selection must
+                        # still be reflected in their guide colors.
+                        self.refresh(panel)
+                        self.assertTrue(self.item(panel, path).isSelected())
+                        self.assertEqual(self.guide_sample(panel, path)[0], tree_guide_color(dark, selected=True))
+                        panel.template_list.clearSelection()
+                        APP.processEvents()
+                        self.assertEqual(self.guide_sample(panel, path)[0], tree_guide_color(dark))
+
+    def test_drop_target_guides_use_selected_contrast_and_restore_selection_color(self):
+        for save, cls in (
+            (library.save_file_template, FileTemplatesPanel),
+            (library.save_project_template, ProjectTemplatesPanel),
+        ):
+            save("outer/inner/a", "[]")
+            save("outer/z", "[]")
+            panel = self.panel(cls)
+            panel._drag_source_name = "drag-source"
+            panel._drag_source_kind = "template"
+            for dark in (False, True):
+                panel.setStyleSheet(load_qss("dark" if dark else "light"))
+                panel.set_dark_mode(dark)
+                for path in ("outer/inner", "outer/inner/a"):
+                    with self.subTest(panel=cls.__name__, dark=dark, path=path):
+                        panel.template_list.clearSelection()
+                        item = self.item(panel, path)
+                        panel._update_drag_hover(item)
+                        APP.processEvents()
+                        guide, background = self.guide_sample(panel, path)
+                        self.assertEqual(guide, tree_guide_color(dark, selected=True))
+                        self.assertEqual(background, QColor(theme_colors(dark)["selection"]))
+                        self.assertGreaterEqual(self.contrast_ratio(guide, background), 3)
+                        panel._clear_drag_hover()
+                        APP.processEvents()
+                        self.assertEqual(self.guide_sample(panel, path)[0], tree_guide_color(dark))
+
+                        # Removing a drop highlight must not hide a guide on a
+                        # row that remains selected underneath it.
+                        item.setSelected(True)
+                        panel._update_drag_hover(item)
+                        panel._clear_drag_hover()
+                        APP.processEvents()
+                        self.assertEqual(self.guide_sample(panel, path)[0], tree_guide_color(dark, selected=True))
 
     def test_children_remain_indented_without_unused_disclosure_slots_in_both_libraries(self):
         for save, cls in (

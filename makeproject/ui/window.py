@@ -37,6 +37,7 @@ from .. import appearance
 from ..preview import PreviewController, PreviewRequest
 from ..generation import GenerationJob
 from ..completion_catalog import CompletionCatalog
+from ..diagnostics import SourceLocation
 from ..updater import (
     UpdateChecker,
     UpdateDownloader,
@@ -538,6 +539,7 @@ class MakeProjectWindow(QMainWindow):
         self.custom_tokens_panel.token_action.connect(self._on_custom_token_action)
 
         self.preview_panel.generate_item_requested.connect(self._generate_item)
+        self.preview_panel.source_requested.connect(self._open_diagnostic_source)
 
     def _completion_data(self, *, force=False):
         data = self._completion_catalog.snapshot(force=force)
@@ -1720,6 +1722,82 @@ class MakeProjectWindow(QMainWindow):
         message = self._ensure_line_in_message(message, line)
         return message, line
 
+    def _diagnostic_location(self, exc: Exception | None, line: int | None) -> SourceLocation | None:
+        if isinstance(exc, YAMLParseError) and exc.template_name:
+            kind = getattr(exc, "template_kind", None)
+            if kind in ("file_template", "project_template") and exc.template_line:
+                return SourceLocation(kind, exc.template_name, exc.template_line)
+            return None
+        if line:
+            return SourceLocation(
+                "project_yaml", self.project_templates_panel.get_current_template_name(), line,
+            )
+        return None
+
+    @staticmethod
+    def _reveal_source_template(panel, name: str):
+        """Reveal the source even when a filter or collapsed folder hides it."""
+        panel.search_box.clear()
+        panel._search_timer.stop()
+        panel._search_filter = ""
+        folder = panel._get_template_folder(name)
+        if folder:
+            panel._expand_folder_ancestors(folder)
+            panel._save_folder_states()
+        panel.refresh_list(immediate=True)
+        panel._select_item_by_path(name)
+        item = panel.template_list.currentItem()
+        if item is not None:
+            panel.template_list.scrollToItem(item)
+
+    def _open_diagnostic_source(self, location: SourceLocation):
+        """Open a reported source in the app, retaining existing unsaved edits."""
+        if not isinstance(location, SourceLocation) or location.line < 1:
+            return
+        if location.kind == "file_template":
+            panel = self.file_templates_panel
+            name = location.name
+            if not name:
+                return
+            if panel._current_template != name:
+                if panel._editing_new or (panel._current_template is None and panel.editor.toPlainText()):
+                    self._show_status("Name or save your new file template before opening another template.")
+                    return
+                content = library.get_file_template(name)
+                if content is None or isinstance(content, bytes):
+                    self._show_status(f'Cannot open source template "{name}" as text. It may have been moved or deleted.')
+                    return
+                panel._load_template(name)
+            self.bottom_tabs._on_button_clicked(0)
+            self._reveal_source_template(panel, name)
+            editor = panel.editor
+            # SVG source is editable even when its media preview is visible.
+            panel._show_text_editor()
+        elif location.kind in ("project_yaml", "project_template"):
+            panel = self.project_templates_panel
+            name = location.name
+            if name and panel.get_current_template_name() != name:
+                if panel.is_editing_new() or (not panel.get_current_template_name() and self.yaml_editor.toPlainText()):
+                    self._show_status("Name or save your new project template before opening another template.")
+                    return
+                if library.load_project_template(name) is None:
+                    self._show_status(f'Cannot open project template "{name}". It may have been moved or deleted.')
+                    return
+                self._load_project_template(name)
+            if name:
+                self._reveal_source_template(panel, name)
+            editor = self.yaml_editor
+        else:
+            return
+
+        # A draft may have fewer lines than the saved source used by the preview.
+        line = min(location.line, editor.document().blockCount())
+        block = editor.document().findBlockByNumber(line - 1)
+        editor.setTextCursor(QTextCursor(block))
+        editor.setFocus(Qt.FocusReason.OtherFocusReason)
+        editor.centerCursor()
+        self._update_workspace_chrome()
+
     def _update_preview(self):
         """Snapshot the inputs, then render without blocking text input."""
         if self._closing:
@@ -1732,7 +1810,10 @@ class MakeProjectWindow(QMainWindow):
         if error:
             self.yaml_editor.set_error_line(line)
             self.yaml_editor.set_warning_line(None)
-            self.preview_panel.update_tree(self._last_valid_tree, error)
+            self.preview_panel.update_tree(
+                self._last_valid_tree, error,
+                status_location=self._diagnostic_location(None, line),
+            )
             return
         self.details_panel.set_custom_fields(
             metadata.fields if metadata else [], animate=animate_fields,
@@ -1752,7 +1833,10 @@ class MakeProjectWindow(QMainWindow):
             message, line = self._describe_yaml_error(result.error, result.request.yaml_text)
             self.yaml_editor.set_error_line(line)
             self.yaml_editor.set_warning_line(None)
-            self.preview_panel.update_tree(self._last_valid_tree, message)
+            self.preview_panel.update_tree(
+                self._last_valid_tree, message,
+                status_location=self._diagnostic_location(result.error, line),
+            )
             return
         self.yaml_editor.set_error_line(None)
         self.yaml_editor.set_warning_line(result.warning_line)
@@ -1760,6 +1844,7 @@ class MakeProjectWindow(QMainWindow):
         self.preview_panel.update_tree(
             result.tree, result.warning,
             status_kind="warning" if result.warning else "error",
+            status_location=self._diagnostic_location(None, result.warning_line) if result.warning else None,
         )
 
     def _generate_project(self):

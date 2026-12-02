@@ -74,10 +74,12 @@ class YAMLParseError(Exception):
         line: int = None,
         template_name: str | None = None,
         template_line: int | None = None,
+        template_kind: str | None = None,
     ):
         self.line = line
         self.template_name = template_name
         self.template_line = template_line
+        self.template_kind = template_kind
         self.message = message
         if template_name and template_line:
             super().__init__(
@@ -289,6 +291,64 @@ def preprocess_yaml(text: str) -> str:
     return "".join(lines)
 
 
+class _SourceText(str):
+    """A YAML string retaining its location for errors raised while rendering."""
+
+    def __new__(cls, value, source_line, source_text=""):
+        instance = super().__new__(cls, value)
+        instance.source_line = source_line
+        instance.source_text = source_text
+        return instance
+
+    def line_at(self, offset: int) -> int:
+        # Folded/quoted YAML can collapse newlines or decode escapes. Locate the
+        # corresponding token in the original scalar rather than counting the
+        # decoded string's lines in those cases.
+        token_index = sum(1 for _ in _TOKEN_PREFIX.finditer(self, 0, offset))
+        if _TOKEN_PREFIX.match(self, offset):
+            source_tokens = list(_TOKEN_PREFIX.finditer(self.source_text))
+            if token_index < len(source_tokens):
+                return self.source_line + self.source_text.count("\n", 0, source_tokens[token_index].start())
+        return self.source_line + self.count("\n", 0, offset)
+
+
+class _SourceMapping(dict):
+    source_line: int
+    key_lines: dict
+    value_lines: dict
+
+
+class _SourceLoader(yaml.SafeLoader):
+    """Keep SafeLoader's value semantics, adding source positions to text/maps."""
+
+    def construct_source_string(self, node):
+        value = self.construct_scalar(node)
+        source = node.start_mark.buffer[node.start_mark.index:node.end_mark.index]
+        return _SourceText(value, node.start_mark.line + 1, source)
+
+    def construct_source_mapping(self, node):
+        result = _SourceMapping()
+        result.source_line = node.start_mark.line + 1
+        result.key_lines = {}
+        result.value_lines = {}
+        yield result
+        result.update(self.construct_mapping(node))
+        result.key_lines = {
+            key.value: key.start_mark.line + 1
+            for key, _value in node.value
+            if isinstance(key, yaml.ScalarNode)
+        }
+        result.value_lines = {
+            key.value: value.start_mark.line + 1
+            for key, value in node.value
+            if isinstance(key, yaml.ScalarNode)
+        }
+
+
+_SourceLoader.add_constructor("tag:yaml.org,2002:str", _SourceLoader.construct_source_string)
+_SourceLoader.add_constructor("tag:yaml.org,2002:map", _SourceLoader.construct_source_mapping)
+
+
 def parse_yaml(text: str) -> Tuple[Optional[Dict], Optional[str]]:
     """
     Parse YAML text with tab preprocessing.
@@ -296,7 +356,7 @@ def parse_yaml(text: str) -> Tuple[Optional[Dict], Optional[str]]:
     """
     try:
         processed = preprocess_yaml(text)
-        data = yaml.safe_load(processed)
+        data = yaml.load(processed, Loader=_SourceLoader)
         return data, None
     except yaml.YAMLError as e:
         # Extract line number from YAML error
@@ -389,21 +449,24 @@ def _decorate_template_error(
             str(exc),
             template_name=template_name,
             template_line=None,
+            template_kind=template_kind.replace(" ", "_"),
         )
     if exc.template_name:
         return exc
 
     message = exc.message
-    template_line = None
+    template_line = exc.line
 
     token_match = re.search(r'Unknown token "([^"]+)"', message)
     keyword_match = re.search(r'Unknown keyword "([^"]+)"', message)
     if token_match:
         token_name = token_match.group(1)
-        template_line = _find_token_line_in_text(template_text, token_name)
+        if template_line is None:
+            template_line = _find_token_line_in_text(template_text, token_name)
         message = f'Unknown token "{token_name}" in {template_kind} "{template_name}".'
     elif keyword_match:
-        template_line = _find_key_line_in_text(template_text, keyword_match.group(1))
+        if template_line is None:
+            template_line = _find_key_line_in_text(template_text, keyword_match.group(1))
         message += f' In {template_kind} "{template_name}".'
     else:
         shorthand_match = re.search(
@@ -412,16 +475,15 @@ def _decorate_template_error(
         )
         if shorthand_match:
             key = shorthand_match.group(1)
-            template_line = _find_key_line_in_text(template_text, key)
+            if template_line is None:
+                template_line = _find_key_line_in_text(template_text, key)
             message = f'Invalid shorthand folder for "{key}" in {template_kind} "{template_name}".'
-
-    if template_line is None and exc.line:
-        template_line = exc.line
 
     return YAMLParseError(
         message,
         template_name=template_name,
         template_line=template_line,
+        template_kind=template_kind.replace(" ", "_"),
     )
 
 
@@ -703,13 +765,31 @@ def substitute_tokens(text: str, context: Dict[str, str]) -> str:
         return text
 
     pieces = []
+    source_segments = []
+    rendered_length = 0
+
+    def append_piece(value, source_start, generated=False):
+        nonlocal rendered_length
+        source_segments.append((rendered_length, len(value), source_start, generated))
+        pieces.append(value)
+        rendered_length += len(value)
+
+    def source_line(offset):
+        if isinstance(text, _SourceText):
+            return text.line_at(offset)
+        return text.count("\n", 0, offset) + 1
+
+    def original_offset(rendered_offset):
+        for begin, length, source_start, generated in source_segments:
+            if begin <= rendered_offset < begin + length:
+                return source_start if generated else source_start + rendered_offset - begin
+        return 0
+
     cursor = 0
-    line = 1
     token_start = _PYTHON_START.search(text, cursor)
     while token_start:
-        pieces.append(text[cursor:token_start.start()])
+        append_piece(text[cursor:token_start.start()], cursor)
         start = token_start.end()
-        line += text.count("\n", cursor, token_start.start())
         try:
             if token_start.group(1) == "}":
                 end_match = _PYTHON_END.search(text, start)
@@ -724,13 +804,12 @@ def substitute_tokens(text: str, context: Dict[str, str]) -> str:
                 cursor = end + 1
                 expression = "\n" not in code.strip()
             value = _execute_python(code, context)
-            pieces.append(_format_python_value(value, expression=expression))
+            append_piece(_format_python_value(value, expression=expression), token_start.start(), generated=True)
         except Exception as exc:
             message = exc.message if isinstance(exc, YAMLParseError) else f"Python token error: {exc}"
-            raise YAMLParseError(message, line=line) from exc
-        line += text.count("\n", token_start.start(), cursor)
+            raise YAMLParseError(message, line=source_line(token_start.start())) from exc
         token_start = _PYTHON_START.search(text, cursor)
-    pieces.append(text[cursor:])
+    append_piece(text[cursor:], cursor)
     rendered = "".join(pieces)
 
     def replace_token(match):
@@ -746,12 +825,12 @@ def substitute_tokens(text: str, context: Dict[str, str]) -> str:
                 expression = "\n" not in code.strip() and _compile_python(code.strip())[1]
                 return _format_python_value(value, expression=expression)
             except Exception as exc:
-                line = rendered.count("\n", 0, match.start()) + 1
+                line = source_line(original_offset(match.start()))
                 raise YAMLParseError(f'Python token "{token_name}" error: {exc}', line=line) from exc
         if lookup in context:
             value = context[lookup]
             return "" if value is None else str(value)
-        line = rendered.count("\n", 0, match.start()) + 1
+        line = source_line(original_offset(match.start()))
         raise YAMLParseError(f'Unknown token "{token_name}".', line=line)
 
     return _TOKEN.sub(replace_token, rendered)
@@ -877,35 +956,62 @@ def _collect_nodes(
     """Process a list of YAML items into file nodes."""
     nodes: List[FileNode] = []
     for item in items:
-        if isinstance(item, str):
-            filename = substitute_tokens(item, context)
-            filename = sanitize_filename(filename)
-            nodes.append(FileNode(
-                name=filename,
-                content="",
-                is_folder=False,
-                source_template=source_template,
-            ))
-            continue
-        if isinstance(item, dict) and "python" in item:
-            code = _normalize_token_value(item["python"])
-            items_from_code = _run_python_items(code, context, "python")
-            nodes.extend(_collect_nodes(
-                items_from_code,
+        try:
+            if isinstance(item, str):
+                filename = substitute_tokens(item, context)
+                filename = sanitize_filename(filename)
+                nodes.append(FileNode(
+                    name=filename,
+                    content="",
+                    is_folder=False,
+                    source_template=source_template,
+                ))
+                continue
+            if isinstance(item, dict) and "python" in item:
+                code = _normalize_token_value(item["python"])
+                try:
+                    items_from_code = _run_python_items(code, context, "python")
+                    nodes.extend(_collect_nodes(
+                        items_from_code,
+                        context,
+                        include_stack,
+                        source_template=source_template,
+                        allow_missing_templates=allow_missing_templates,
+                    ))
+                except YAMLParseError as exc:
+                    # Generated YAML has no editor of its own. Point back to
+                    # the Python producer, unless a real included file failed.
+                    if exc.template_name:
+                        raise
+                    raise YAMLParseError(exc.message, line=_item_source_line(item)) from exc
+                continue
+            nodes.extend(_process_file_item(
+                item,
                 context,
                 include_stack,
-                source_template=source_template,
-                allow_missing_templates=allow_missing_templates,
+                source_template,
+                allow_missing_templates,
             ))
-            continue
-        nodes.extend(_process_file_item(
-            item,
-            context,
-            include_stack,
-            source_template,
-            allow_missing_templates,
-        ))
+        except YAMLParseError as exc:
+            if exc.template_name or exc.line is not None:
+                raise
+            line = _item_source_line(item, exc.message)
+            if line is None:
+                raise
+            raise YAMLParseError(exc.message, line=line) from exc
     return nodes
+
+
+def _item_source_line(item, message="") -> int | None:
+    if isinstance(item, _SourceMapping):
+        keyword = re.search(r'Unknown keyword "([^"]+)"', message)
+        if keyword and keyword.group(1) in item.key_lines:
+            return item.key_lines[keyword.group(1)]
+        for key in ("project_template", "file_template", "folder_template", "template", "python"):
+            if key in item:
+                return item.value_lines.get(key, item.source_line)
+        return item.source_line
+    return getattr(item, "source_line", None)
 
 
 def build_file_tree(
@@ -945,9 +1051,13 @@ def build_file_tree(
 
 def _normalize_token_value(value: Any) -> str:
     """Normalize YAML values that might be token mappings into strings."""
+    if isinstance(value, str):
+        return value
     if isinstance(value, dict) and len(value) == 1:
         key, mapped_value = next(iter(value.items()))
         if mapped_value is None:
+            if isinstance(key, _SourceText):
+                return _SourceText(f"{{{key}}}", key.source_line, f"{{{key.source_text}}}")
             return f"{{{key}}}"
     if value is None:
         return ""
@@ -1025,6 +1135,7 @@ def _process_file_item(
                 f'Invalid YAML in project template "{template_name}": {error}',
                 template_name=template_name,
                 template_line=template_line,
+                template_kind="project_template",
             )
         file_items = _extract_file_items(data)
         if file_items is None:

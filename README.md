@@ -116,6 +116,11 @@ settings. The Settings window opens at 1064 × 700 pixels (limited by available
 screen space) and remains resizable. Existing saved font sizes and panel
 positions are preserved.
 
+Errors and missing-template warnings above **Generated files** include an
+underlined source location. Click it (or focus it and press Return) to open the
+relevant file or project template and jump to the reported line. Hidden folders
+are expanded and existing drafts are preserved.
+
 ## Project Templates (YAML)
 
 Project templates are YAML files that describe the folder structure and file contents to generate.
@@ -218,6 +223,8 @@ depth. Folder counts include all descendant templates, even when collapsed or
 filtered. Search reveals matching files with their parent folders. Left/Right
 arrows collapse, expand, or navigate the hierarchy; empty folders stay visible.
 The generated-project preview uses the same icons, spacing, and branch guides.
+Guides continue through expanded subfolders to the next sibling and gain contrast
+on selected rows and drag targets in either theme.
 Opening an empty folder reveals an **Empty folder** child row. Folder toggles
 reuse existing rows, while still detecting files added or removed in Finder.
 

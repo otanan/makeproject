@@ -4,6 +4,7 @@ Panels and controls used by the main MakeProject window.
 
 import sys
 import subprocess
+from html import escape
 from pathlib import Path, PurePosixPath
 from time import monotonic
 
@@ -24,6 +25,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ..styles import get_code_font, theme_colors
+from ..diagnostics import SourceLocation
 from .. import library
 from ..highlighter import PythonHighlighter
 from ..widgets import ToggleSwitch
@@ -33,7 +35,7 @@ from .media_preview import MediaPreview
 from .delete_confirmation_dialog import DeleteConfirmationDialog, DeleteFolderConfirmationDialog
 from .name_conflict_dialog import NameConflictDialog
 from .template_items import TemplateListItem, AddTemplateButton, FolderListItem
-from .tree_rows import EmptyFolderRow
+from .tree_rows import EmptyFolderRow, GuidedTreeRow
 from .preview_tree import GuidedPreviewTree, ROLE_FILE_COUNT
 
 
@@ -128,6 +130,15 @@ ROLE_TREE_ANCESTOR_CONTINUATIONS = Qt.ItemDataRole.UserRole + 5
 
 class _TemplateListMixin:
     """Shared filesystem drop semantics for both template lists."""
+
+    def _on_tree_selection_changed(self, selected, deselected):
+        # Only repaint affected rows, including selection changes during a
+        # refresh and folder clicks that do not load a template into an editor.
+        for index in (*selected.indexes(), *deselected.indexes()):
+            item = self.template_list.itemFromIndex(index)
+            widget = self.template_list.itemWidget(item)
+            if isinstance(widget, GuidedTreeRow):
+                widget.set_tree_selected(item.isSelected())
 
     def _folder_rename_hit(self, item, position):
         """Only the folder name/icon can begin rename; disclosure areas toggle."""
@@ -268,6 +279,7 @@ class _TemplateListMixin:
         widget = self.template_list.itemWidget(item)
         widget.set_tree_position(depth, ancestor_continuations=ancestor_continuations, last_child=last_child)
         widget.set_dark_mode(self._list_dark_mode)
+        widget.set_tree_selected(item.isSelected())
         item.setSizeHint(widget.sizeHint())
         path = item.data(ROLE_ITEM_PATH)
         if path:
@@ -685,6 +697,8 @@ class _TemplateListMixin:
                 self._drag_hover_item = target_item
                 color = theme_colors(self._list_dark_mode)["selection"]
                 widget.setStyleSheet(f"background-color: {color}; border-radius: 4px;")
+                if isinstance(widget, GuidedTreeRow):
+                    widget.set_tree_drop_target(True)
         else:
             color = theme_colors(self._list_dark_mode)["selection"]
             self.template_list.viewport().setStyleSheet(f"background-color: {color};")
@@ -696,6 +710,8 @@ class _TemplateListMixin:
                 widget = self.template_list.itemWidget(self._drag_hover_item)
                 if widget:
                     widget.setStyleSheet("")
+                    if isinstance(widget, GuidedTreeRow):
+                        widget.set_tree_drop_target(False)
             except RuntimeError:
                 pass
         self._drag_hover_item = None
@@ -815,6 +831,7 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
         layout.addWidget(self.search_box)
 
         self.template_list = QListWidget()
+        self.template_list.selectionModel().selectionChanged.connect(self._on_tree_selection_changed)
         self.template_list.setSpacing(0)
         self.template_list.setViewportMargins(0, 0, 0, 0)
         self.template_list.itemClicked.connect(self._on_item_clicked)
@@ -2071,6 +2088,7 @@ class PreviewPanel(QFrame):
     """Right middle panel: file tree preview and content viewer."""
 
     generate_item_requested = pyqtSignal(str)  # Emits path of item to generate
+    source_requested = pyqtSignal(object)  # Emits the diagnostic's SourceLocation.
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2093,6 +2111,11 @@ class PreviewPanel(QFrame):
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.status_label.setWordWrap(True)
+        self.status_label.setOpenExternalLinks(False)
+        self.status_label.linkActivated.connect(self._open_status_source)
+        self._status_message = ""
+        self._status_class = "muted"
+        self._status_location = None
         header_layout.addWidget(self.status_label, 1)
 
         layout.addLayout(header_layout)
@@ -2154,24 +2177,75 @@ class PreviewPanel(QFrame):
         self._expansion_states = {}
         self._tree_structure_signature = None
         self._displayed_content = None
+        self.status_label.installEventFilter(self)
 
     def set_project_name(self, name: str | None):
         self.header_label.setToolTip(f"Generated files for {name}" if name else "Preview of the generated project structure")
 
-    def _set_status(self, message: str, status_class: str):
-        self.status_label.setText(message)
-        self.status_label.setProperty("class", status_class)
+    def _set_status(self, message: str, status_class: str, location: SourceLocation | None = None):
+        self._status_message = message
+        self._status_class = status_class
+        self._status_location = location if message and status_class in ("error", "warning") else None
+        self._render_status()
+
+    def _render_status(self):
+        message = self._status_message
+        location = self._status_location
+        self.status_label.setProperty("class", self._status_class)
         self.status_label.style().polish(self.status_label)
+        self.status_label.setAccessibleName(message)
+        if location is None:
+            self.status_label.setTextFormat(Qt.TextFormat.PlainText)
+            self.status_label.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+            self.status_label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.status_label.setText(message)
+            self.status_label.setToolTip("")
+            self.status_label.setAccessibleDescription("")
+            return
+
+        name = location.name or "Project YAML"
+        tooltip = f"Open {name} at line {location.line}"
+        self.status_label.setToolTip(tooltip)
+        self.status_label.setAccessibleDescription(tooltip)
+        self.status_label.setTextFormat(Qt.TextFormat.RichText)
+        self.status_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.LinksAccessibleByMouse
+            | Qt.TextInteractionFlag.LinksAccessibleByKeyboard
+        )
+        self.status_label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+        # Retain the diagnostic wording, linking its source suffix when present.
+        # The destination is held separately, never parsed from message text.
+        suffixes = (
+            f'(template "{location.name}", line {location.line})',
+            f"(line {location.line})",
+            f"line {location.line}",
+        )
+        linked = next((suffix for suffix in suffixes if message.endswith(suffix)), message)
+        prefix = message[:-len(linked)] if linked else message
+        colors = theme_colors(self._dark_mode)
+        color = colors.get(self._status_class, colors["text"])
+        self.status_label.setText(
+            escape(prefix).replace("\n", "<br/>")
+            + f'<a href="makeproject-source" style="color: {color}; text-decoration: underline;">'
+            + escape(linked).replace("\n", "<br/>")
+            + "</a>"
+        )
+
+    def _open_status_source(self, href: str):
+        if href == "makeproject-source" and self._status_location is not None:
+            self.source_requested.emit(self._status_location)
 
     def update_tree(
         self,
         root_node,
         status_message: str = None,
         status_kind: str = "error",
+        status_location: SourceLocation | None = None,
     ):
         """Update the preview tree with file nodes."""
         if status_message and status_kind == "error":
-            self._set_status(status_message, "error")
+            self._set_status(status_message, "error", status_location)
             return
 
         contents = {}
@@ -2192,7 +2266,7 @@ class PreviewPanel(QFrame):
             self._file_contents = contents
             count = len(contents)
             self._set_status(status_message or f"{count} file{'s' if count != 1 else ''}",
-                             status_kind if status_message else "muted")
+                             status_kind if status_message else "muted", status_location)
             self._update_content_for_item(self.tree.currentItem())
             return
         self._tree_structure_signature = signature
@@ -2214,7 +2288,7 @@ class PreviewPanel(QFrame):
 
         if not root_node:
             if status_message:
-                self._set_status(status_message, status_kind)
+                self._set_status(status_message, status_kind, status_location)
             else:
                 self._set_status("No files", "muted")
             self.tree.clear()
@@ -2226,7 +2300,7 @@ class PreviewPanel(QFrame):
 
         file_count = root_node.file_count()
         if status_message:
-            self._set_status(status_message, status_kind)
+            self._set_status(status_message, status_kind, status_location)
         else:
             self._set_status(
                 f"{file_count} file{'s' if file_count != 1 else ''}",
@@ -2341,8 +2415,14 @@ class PreviewPanel(QFrame):
         parent_item.addChild(placeholder)
 
     def eventFilter(self, obj, event):
-        """Intercept key events to handle navigation over Empty folder placeholders."""
+        """Activate diagnostic links and skip Empty folder placeholders."""
         from PyQt6.QtCore import QEvent
+        if obj == self.status_label and event.type() == QEvent.Type.KeyPress:
+            modifiers = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+            if (self._status_location is not None and not modifiers
+                    and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space)):
+                self._open_status_source("makeproject-source")
+                return True
         if obj == self.tree and event.type() == QEvent.Type.KeyPress:
             key = event.key()
             current = self.tree.currentItem()
@@ -2499,6 +2579,7 @@ class PreviewPanel(QFrame):
         self._dark_mode = dark_mode
         self.content_view.set_dark_mode(dark_mode)
         self.media_preview.set_dark_mode(dark_mode)
+        self._render_status()
         self._apply_disclosure_icons()
         self.tree.update()
 
@@ -2584,6 +2665,7 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         left_layout.addWidget(self.search_box)
 
         self.template_list = QListWidget()
+        self.template_list.selectionModel().selectionChanged.connect(self._on_tree_selection_changed)
         self.template_list.setMinimumWidth(140)
         self.template_list.setSpacing(0)
         self.template_list.setViewportMargins(0, 0, 0, 0)

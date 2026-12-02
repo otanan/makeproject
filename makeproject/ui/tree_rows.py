@@ -23,8 +23,9 @@ def tree_icon_color(dark_mode):
     return QColor(theme_colors(dark_mode)["muted"])
 
 
-def tree_guide_color(dark_mode):
-    return QColor(theme_colors(dark_mode)["border"])
+def tree_guide_color(dark_mode, selected=False):
+    # Structural borders are too faint over the green selection background.
+    return QColor(theme_colors(dark_mode)["muted" if selected else "border"])
 
 
 def tree_muted_color(dark_mode):
@@ -86,12 +87,12 @@ def paint_tree_disclosure(painter, rotation, dark_mode):
     painter.restore()
 
 
-def paint_tree_guides(painter, depth, ancestor_continuations, last_child, *, folder, height, dark_mode):
+def paint_tree_guides(painter, depth, ancestor_continuations, last_child, *, folder, height, dark_mode, selected=False):
     """Shared branch geometry for widget rows and native-tree delegates."""
     if not depth:
         return
     parent_x = Dimensions.LIST_ITEM_BASE_INDENT + TREE_DISCLOSURE_SIZE / 2
-    painter.setPen(QPen(tree_guide_color(dark_mode), 1))
+    painter.setPen(QPen(tree_guide_color(dark_mode, selected), 1))
     middle = height / 2
     for level, continues in enumerate(ancestor_continuations[:depth - 1]):
         if continues:
@@ -156,7 +157,17 @@ class GuidedTreeRow(QWidget):
         self._tree_depth = 0
         self._tree_last_child = True
         self._tree_ancestor_continuations = ()
+        self._tree_selected = False
+        self._tree_drop_target = False
         self._dark_mode = True
+
+    def set_tree_selected(self, selected):
+        self._tree_selected = bool(selected)
+        self.update()
+
+    def set_tree_drop_target(self, highlighted):
+        self._tree_drop_target = bool(highlighted)
+        self.update()
 
     def set_tree_position(self, depth, *, ancestor_continuations=(), last_child=True):
         self._tree_enabled = True
@@ -193,6 +204,7 @@ class GuidedTreeRow(QWidget):
                 painter, self._tree_depth, self._tree_ancestor_continuations,
                 self._tree_last_child, folder=hasattr(self, "disclosure_btn"),
                 height=self.height(), dark_mode=self._dark_mode,
+                selected=self._tree_selected or self._tree_drop_target,
             )
 
 

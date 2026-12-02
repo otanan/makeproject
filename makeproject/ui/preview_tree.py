@@ -28,7 +28,9 @@ def _hierarchy(index):
     def has_next_sibling(node):
         return node.row() + 1 < node.model().rowCount(node.parent())
 
-    return len(ancestors), tuple(has_next_sibling(node) for node in ancestors[:-1]), not has_next_sibling(index)
+    # Each guide joins the children of its parent. The top-level ancestor has
+    # no guide of its own; its child's siblings determine the outermost spine.
+    return len(ancestors), tuple(has_next_sibling(node) for node in ancestors[1:]), not has_next_sibling(index)
 
 
 class GuidedPreviewDelegate(QStyledItemDelegate):
@@ -60,7 +62,8 @@ class GuidedPreviewDelegate(QStyledItemDelegate):
         painter.save()
         painter.translate(base_x, option.rect.top())
         paint_tree_guides(painter, depth, ancestors, last_child, folder=folder,
-                          height=option.rect.height(), dark_mode=view.dark_mode)
+                          height=option.rect.height(), dark_mode=view.dark_mode,
+                          selected=bool(styled.state & QStyle.StateFlag.State_Selected))
         control_x = Dimensions.LIST_ITEM_BASE_INDENT + depth * TREE_INDENT
         icon_x = control_x + TREE_DISCLOSURE_SIZE + TREE_GAP if folder else control_x
         icon_y = (option.rect.height() - TREE_ICON_SIZE) / 2
