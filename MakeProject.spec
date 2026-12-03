@@ -1,6 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import get_package_paths
@@ -8,6 +10,9 @@ from PyInstaller.utils.hooks import get_package_paths
 version_text = (Path("makeproject") / "__init__.py").read_text(encoding="utf-8")
 match = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', version_text)
 app_version = match.group(1) if match else "0.0.0"
+
+# Fail before building a release that has no matching, valid release notes.
+subprocess.run([sys.executable, "scripts/release_notes.py", "--version", app_version, "--check"], check=True)
 
 
 _, pyqt6_path = get_package_paths("PyQt6")
@@ -23,6 +28,7 @@ a = Analysis(
     pathex=[],
     binaries=qt_plugins,
     datas=[
+        ('CHANGELOG.md', 'makeproject'),
         ('makeproject/styles_base.qss', 'makeproject'),
         ('makeproject/styles_dark.qss', 'makeproject'),
         ('makeproject/styles_light.qss', 'makeproject'),

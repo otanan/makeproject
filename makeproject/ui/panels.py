@@ -35,7 +35,7 @@ from .media_preview import MediaPreview
 from .delete_confirmation_dialog import DeleteConfirmationDialog, DeleteFolderConfirmationDialog
 from .name_conflict_dialog import NameConflictDialog
 from .template_items import TemplateListItem, AddTemplateButton, FolderListItem
-from .tree_rows import EmptyFolderRow, GuidedTreeRow
+from .tree_rows import EmptyFolderRow, ElidedNameLabel, GuidedTreeRow, create_tree_drag_pixmap
 from .preview_tree import GuidedPreviewTree, ROLE_FILE_COUNT
 
 
@@ -126,6 +126,7 @@ ROLE_FOLDER_EXPANDED = Qt.ItemDataRole.UserRole + 2  # Folder expanded state
 ROLE_TREE_DEPTH = Qt.ItemDataRole.UserRole + 3
 ROLE_TREE_LAST_CHILD = Qt.ItemDataRole.UserRole + 4
 ROLE_TREE_ANCESTOR_CONTINUATIONS = Qt.ItemDataRole.UserRole + 5
+_INVALID_DROP_TARGET = object()
 
 
 class _TemplateListMixin:
@@ -510,16 +511,32 @@ class _TemplateListMixin:
         return True
 
     def _drop_folder(self, item):
-        if item is None or item.data(ROLE_ITEM_TYPE) == "add_button":
+        """Resolve a container; action/editing rows are never drop destinations."""
+        if item is None:
             return None
+        kind = item.data(ROLE_ITEM_TYPE)
+        if kind not in ("template", "folder", "empty"):
+            return _INVALID_DROP_TARGET
         path = item.data(ROLE_ITEM_PATH)
-        if item.data(ROLE_ITEM_TYPE) in ("folder", "empty"):
+        widget = self.template_list.itemWidget(item)
+        if not path or getattr(widget, "_editable", False):
+            return _INVALID_DROP_TARGET
+        if kind in ("folder", "empty"):
             return path
-        return self._get_template_folder(path) if path else None
+        return self._get_template_folder(path)
+
+    def _can_drop_in_folder(self, folder, source_name=None, source_kind=None):
+        if folder is _INVALID_DROP_TARGET:
+            return False
+        if source_name and folder == self._get_template_folder(source_name):
+            return False
+        return not (source_kind == "folder" and source_name and folder
+                    and (folder == source_name or folder.startswith(source_name + "/")))
 
     def _handle_drop(self, event):
         event.ignore()
         self._stop_drag_scroll()
+        self._clear_drag_hover()
         try:
             source_name = bytes(event.mimeData().data(self._template_mime)).decode("utf-8")
         except UnicodeDecodeError:
@@ -528,10 +545,8 @@ class _TemplateListMixin:
             return
         target = self.template_list.itemAt(event.position().toPoint())
         folder = self._drop_folder(target)
-        if folder == self._get_template_folder(source_name):
-            return
         is_folder = bytes(event.mimeData().data(self._template_mime + "-kind")) == b"folder"
-        if is_folder and folder and (folder == source_name or folder.startswith(source_name + "/")):
+        if not self._can_drop_in_folder(folder, source_name, "folder" if is_folder else "template"):
             return
         move = self._move_folder if is_folder else self._move_template
         if move(source_name, folder):
@@ -679,45 +694,153 @@ class _TemplateListMixin:
         if is_project:
             self.template_renamed.emit(old_name, new_name)
 
-    def _update_drag_hover(self, target_item):
-        key = (target_item, self._drag_source_name)
-        if getattr(self, "_drag_hover_key", None) == key:
-            return
-        self._clear_drag_hover()
-        self._drag_hover_key = key
+    def _setup_drag_feedback(self, layout):
+        """Reserve a quiet footer so drag feedback never shifts the tree rows."""
+        self._drag_feedback = QFrame()
+        self._drag_feedback.setObjectName("templateDragFeedback")
+        policy = self._drag_feedback.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        policy.setVerticalPolicy(QSizePolicy.Policy.Fixed)
+        self._drag_feedback.setSizePolicy(policy)
+        footer = QVBoxLayout(self._drag_feedback)
+        footer.setContentsMargins(4, 5, 4, 4)
+        footer.setSpacing(1)
+        self._drag_status = ElidedNameLabel("Move to top level")
+        self._drag_detail = ElidedNameLabel(" ")
+        for label in (self._drag_status, self._drag_detail):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            footer.addWidget(label)
+        font = self._drag_detail.font()
+        font.setPointSizeF(max(9, font.pointSizeF() - 1))
+        self._drag_detail.setFont(font)
+        layout.addWidget(self._drag_feedback)
+        self._drag_feedback.hide()
+
+    def _clear_drag_target_rows(self):
+        for widget in getattr(self, "_drag_hover_rows", ()):
+            try:
+                widget.set_tree_drop_target(False)
+                widget.set_tree_drop_peer(False)
+            except RuntimeError:
+                pass  # A refresh may already have deleted this row.
+        self._drag_hover_rows = []
+        self._drag_hover_item = None
+
+    def _update_drag_hover(self, target_item, *, copy=False):
         folder = self._drop_folder(target_item)
-        if self._drag_source_name and folder == self._get_template_folder(self._drag_source_name):
-            return
-        if (getattr(self, "_drag_source_kind", None) == "folder" and folder
-                and (folder == self._drag_source_name or folder.startswith(self._drag_source_name + "/"))):
-            return
-        if target_item is not None:
-            widget = self.template_list.itemWidget(target_item)
-            if widget:
-                self._drag_hover_item = target_item
-                color = theme_colors(self._list_dark_mode)["selection"]
-                widget.setStyleSheet(f"background-color: {color}; border-radius: 4px;")
-                if isinstance(widget, GuidedTreeRow):
-                    widget.set_tree_drop_target(True)
+        source = None if copy else self._drag_source_name
+        kind = None if copy else getattr(self, "_drag_source_kind", None)
+        valid = self._can_drop_in_folder(folder, source, kind)
+        key = (folder, source, kind, copy)
+        if getattr(self, "_drag_hover_key", None) == key:
+            return valid
+        self._clear_drag_target_rows()
+        self._drag_hover_key = key
+        if not hasattr(self, "_drag_disabled_actions"):
+            self._drag_disabled_actions = []
+        for index in range(self.template_list.count()):
+            item = self.template_list.item(index)
+            widget = self.template_list.itemWidget(item)
+            row_kind = item.data(ROLE_ITEM_TYPE)
+            if row_kind == "add_button" and widget and widget.isEnabled():
+                self._drag_disabled_actions.append(widget)
+                widget.setEnabled(False)
+            if not valid or item.isHidden() or not isinstance(widget, GuidedTreeRow):
+                continue
+            path = item.data(ROLE_ITEM_PATH)
+            if row_kind == "folder" and path == folder:
+                widget.set_tree_drop_target(True)
+                self._drag_hover_item = item
+                self._drag_hover_rows.append(widget)
+            elif (row_kind == "template" and path and path != source
+                  and not getattr(widget, "_editable", False)
+                  and self._get_template_folder(path) == folder):
+                widget.set_tree_drop_peer(True)
+                self._drag_hover_rows.append(widget)
+        colors = theme_colors(self._list_dark_mode)
+        if valid:
+            destination = folder.replace("/", " / ") if folder else "top level"
+            headline = f"{'Copy' if copy else 'Move'} to {destination}"
+            detail = self._get_template_display_name(source) if source else "Files from Finder"
+        elif folder is _INVALID_DROP_TARGET:
+            headline, detail = "Not a drop destination", "Choose a folder or the file list"
+        elif source and folder == self._get_template_folder(source):
+            headline = f"Already in {folder.replace('/', ' / ') if folder else 'top level'}"
+            detail = "Releasing here leaves it in place"
         else:
-            color = theme_colors(self._list_dark_mode)["selection"]
-            self.template_list.viewport().setStyleSheet(f"background-color: {color};")
+            headline, detail = "Cannot move a folder into itself", "Choose another destination"
+        self._drag_status.setText(headline)
+        self._drag_status.setToolTip(headline)
+        self._drag_detail.setText(detail)
+        self._drag_detail.setToolTip(detail)
+        self._drag_status.setStyleSheet(f"color: {colors['accent' if valid else 'muted']}; background: transparent;")
+        self._drag_detail.setStyleSheet(f"color: {colors['muted']}; background: transparent;")
+        self._drag_feedback.setStyleSheet(f"QFrame#templateDragFeedback {{ border: none; border-top: 1px solid {colors['border']}; background: transparent; }}")
+        self._drag_feedback.show()
+        return valid
 
     def _clear_drag_hover(self):
         self._drag_hover_key = None
-        if self._drag_hover_item is not None:
+        self._clear_drag_target_rows()
+        for widget in getattr(self, "_drag_disabled_actions", ()):
             try:
-                widget = self.template_list.itemWidget(self._drag_hover_item)
-                if widget:
-                    widget.setStyleSheet("")
-                    if isinstance(widget, GuidedTreeRow):
-                        widget.set_tree_drop_target(False)
+                widget.setEnabled(True)
             except RuntimeError:
                 pass
-        self._drag_hover_item = None
-        self.template_list.viewport().setStyleSheet("")
+        self._drag_disabled_actions = []
+        if hasattr(self, "_drag_feedback"):
+            self._drag_feedback.hide()
 
-    def _update_drag_autoscroll(self, position):
+    def _start_drag(self):
+        """Use the same compact label and cleanup for both template libraries."""
+        from PyQt6.QtCore import QMimeData
+        from PyQt6.QtGui import QDrag
+
+        if not self._drag_source_name:
+            return
+        source = self._drag_source_name
+        kind = getattr(self, "_drag_source_kind", None) or "template"
+        drag = QDrag(self.template_list)
+        mime = QMimeData()
+        mime.setData(self._template_mime, source.encode())
+        mime.setData(self._template_mime + "-kind", kind.encode())
+        drag.setMimeData(mime)
+        drag.setPixmap(create_tree_drag_pixmap(
+            self._get_template_display_name(source), "folder" if kind == "folder" else "file", self._list_dark_mode,
+            self.template_list.font(), self.template_list.devicePixelRatioF(),
+        ))
+        # Put the small label below/right of the pointer, leaving the target clear.
+        drag.setHotSpot(QPoint(-14, -16))
+        item = getattr(self, "_tree_items", {}).get(("folder" if kind == "folder" else "template", source))
+        row = self.template_list.itemWidget(item) if item is not None else None
+        if isinstance(row, GuidedTreeRow):
+            row.set_tree_drag_source(True)
+        self._click_timer.stop()
+        self._pending_click_name = None
+        self._update_drag_hover(item)
+        try:
+            drag.exec(Qt.DropAction.MoveAction)
+        finally:
+            self._stop_drag_scroll()
+            self._clear_drag_hover()
+            if isinstance(row, GuidedTreeRow):
+                try:
+                    row.set_tree_drag_source(False)
+                except RuntimeError:
+                    pass
+            self._drag_start_pos = None
+            self._drag_source_name = None
+            self._drag_source_kind = None
+            self._mouse_click_in_progress = False
+            drag.deleteLater()
+
+    def _update_drag_autoscroll(self, position, *, copy=False):
+        if not self.template_list.viewport().rect().contains(position):
+            self._stop_drag_scroll()
+            return
+        self._drag_hover_position = QPoint(position)
+        self._drag_hover_copy = copy
         if not hasattr(self, "_drag_scroll_timer"):
             self._drag_scroll_timer = QTimer(self)
             self._drag_scroll_timer.setInterval(50)
@@ -733,8 +856,12 @@ class _TemplateListMixin:
     def _scroll_drag_view(self):
         bar = self.template_list.verticalScrollBar()
         bar.setValue(bar.value() + self._drag_scroll_direction * bar.singleStep())
+        position = getattr(self, "_drag_hover_position", None)
+        if position is not None:
+            self._update_drag_hover(self.template_list.itemAt(position), copy=self._drag_hover_copy)
 
     def _stop_drag_scroll(self):
+        self._drag_hover_position = None
         if hasattr(self, "_drag_scroll_timer"):
             self._drag_scroll_timer.stop()
 
@@ -851,6 +978,7 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
         self.template_list.viewport().setAcceptDrops(True)
         
         layout.addWidget(self.template_list)
+        self._setup_drag_feedback(layout)
 
         self.refresh_list()
 
@@ -1180,9 +1308,12 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
                 if event.mimeData().hasFormat("application/x-makeproject-template"):
                     drop_pos = event.position().toPoint()
                     target_item = self.template_list.itemAt(drop_pos)
-                    self._update_drag_hover(target_item)
+                    valid = self._update_drag_hover(target_item)
                     self._update_drag_autoscroll(drop_pos)
-                    event.acceptProposedAction()
+                    if valid:
+                        event.acceptProposedAction()
+                    else:
+                        event.ignore()
                     return True
                     
             elif event.type() == QEvent.Type.Drop:
@@ -1232,68 +1363,6 @@ class ProjectTemplatesPanel(_TemplateListMixin, QFrame):
                                 return True
         return super().eventFilter(obj, event)
 
-    def _start_drag(self):
-        """Initiate a drag operation for a template."""
-        from PyQt6.QtCore import QMimeData, QRect
-        from PyQt6.QtGui import QDrag, QPixmap, QPainter
-        
-        if not self._drag_source_name:
-            return
-            
-        drag = QDrag(self.template_list)
-        mime_data = QMimeData()
-        mime_data.setData("application/x-makeproject-template", self._drag_source_name.encode())
-        mime_data.setData(self._template_mime + "-kind", getattr(self, "_drag_source_kind", "template").encode())
-        drag.setMimeData(mime_data)
-
-        # Create enhanced visual drag feedback with shadow
-        display_name = self._get_template_display_name(self._drag_source_name)
-        font = self.template_list.font()
-        metrics = self.template_list.fontMetrics()
-
-        # Calculate dimensions
-        text_width = metrics.horizontalAdvance(display_name)
-        total_width = text_width + 24
-        text_height = metrics.height() + 12
-
-        # Create pixmap with extra space for shadow
-        pixmap = QPixmap(total_width + 4, text_height + 4)
-        pixmap.fill(Qt.GlobalColor.transparent)
-
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        # Draw shadow (offset by 2px)
-        shadow_rect = QRect(2, 2, total_width, text_height)
-        painter.setBrush(QColor(0, 0, 0, 60))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(shadow_rect, 6, 6)
-
-        # Draw main background
-        main_rect = QRect(0, 0, total_width, text_height)
-        painter.setBrush(QColor(theme_colors(self._list_dark_mode)["selection"]))
-        painter.drawRoundedRect(main_rect, 4, 4)
-
-        # Draw text
-        painter.setPen(QColor(255, 255, 255))
-        painter.setFont(font)
-        text_rect = QRect(12, 0, text_width, text_height)
-        painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, display_name)
-        painter.end()
-
-        drag.setPixmap(pixmap)
-        drag.setHotSpot(QPoint(total_width // 2, text_height // 2))
-        
-        self._click_timer.stop()
-        self._pending_click_name = None
-        try:
-            drag.exec(Qt.DropAction.MoveAction)
-        finally:
-            self._stop_drag_scroll()
-            self._clear_drag_hover()
-            self._drag_start_pos = None
-            self._drag_source_name = None
-            self._mouse_click_in_progress = False
 
     def _on_current_item_changed(self, current, previous):
         if self._refreshing or current is None:
@@ -2686,6 +2755,7 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         self.template_list.viewport().setAcceptDrops(True)
         
         left_layout.addWidget(self.template_list, 1)
+        self._setup_drag_feedback(left_layout)
 
         self.import_status = QLabel()
         self.import_status.setProperty("class", "muted")
@@ -2776,6 +2846,8 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
             return
         target = self.template_list.itemAt(position)
         folder = self._drop_folder(target)
+        if not self._can_drop_in_folder(folder):
+            return
         from .import_jobs import FileImportJob
         self._import_job = FileImportJob(sources, folder)
         self._import_job.signals.finished.connect(self._finish_import)
@@ -2818,9 +2890,12 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
     def dragMoveEvent(self, event):
         if self._accepts_drop(event.mimeData()) and event.mimeData().hasUrls():
             position = self.template_list.viewport().mapFrom(self, event.position().toPoint())
-            self._update_drag_hover(self.template_list.itemAt(position))
-            event.setDropAction(Qt.DropAction.CopyAction)
-            event.accept()
+            self._update_drag_autoscroll(position, copy=True)
+            if self._update_drag_hover(self.template_list.itemAt(position), copy=True):
+                event.setDropAction(Qt.DropAction.CopyAction)
+                event.accept()
+            else:
+                event.ignore()
         else:
             event.ignore()
 
@@ -3092,6 +3167,9 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
         # Finder URLs dropped over search/editor areas import at the library root.
         # Keep ordinary text drags under the editor's native handling.
         if (hasattr(self, "editor") and obj in (self.search_box, self.editor, self.editor.viewport())
+                and event.type() == QEvent.Type.DragLeave):
+            self._clear_drag_hover()
+        if (hasattr(self, "editor") and obj in (self.search_box, self.editor, self.editor.viewport())
                 and event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop)
                 and event.mimeData().hasUrls()):
             if not self._accepts_drop(event.mimeData()):
@@ -3100,6 +3178,7 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
                 position = self.template_list.viewport().mapFromGlobal(obj.mapToGlobal(event.position().toPoint()))
                 self._import_dropped_urls(event, position)
             else:
+                self._update_drag_hover(None, copy=True)
                 event.setDropAction(Qt.DropAction.CopyAction)
                 event.accept()
             return True
@@ -3196,11 +3275,15 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
                 if self._accepts_drop(event.mimeData()):
                     drop_pos = event.position().toPoint()
                     target_item = self.template_list.itemAt(drop_pos)
-                    self._update_drag_hover(target_item)
-                    self._update_drag_autoscroll(drop_pos)
-                    if event.mimeData().hasUrls() and not event.mimeData().hasFormat(self._template_mime):
+                    copy = event.mimeData().hasUrls() and not event.mimeData().hasFormat(self._template_mime)
+                    if copy:
                         self._drag_source_name = None
                         self._drag_source_kind = None
+                    valid = self._update_drag_hover(target_item, copy=copy)
+                    self._update_drag_autoscroll(drop_pos, copy=copy)
+                    if not valid:
+                        event.ignore()
+                    elif copy:
                         event.setDropAction(Qt.DropAction.CopyAction)
                         event.accept()
                     else:
@@ -3251,68 +3334,6 @@ class FileTemplatesPanel(_TemplateListMixin, QFrame):
                                 return True
         return super().eventFilter(obj, event)
 
-    def _start_drag(self):
-        """Initiate a drag operation for a file template."""
-        from PyQt6.QtCore import QMimeData
-        from PyQt6.QtGui import QDrag, QPixmap, QPainter
-        
-        if not self._drag_source_name:
-            return
-            
-        drag = QDrag(self.template_list)
-        mime_data = QMimeData()
-        mime_data.setData("application/x-makeproject-filetemplate", self._drag_source_name.encode())
-        mime_data.setData(self._template_mime + "-kind", getattr(self, "_drag_source_kind", "template").encode())
-        drag.setMimeData(mime_data)
-
-        # Create enhanced visual drag feedback with shadow
-        display_name = self._get_template_display_name(self._drag_source_name)
-        font = self.template_list.font()
-        metrics = self.template_list.fontMetrics()
-
-        # Calculate dimensions
-        text_width = metrics.horizontalAdvance(display_name)
-        total_width = text_width + 24
-        text_height = metrics.height() + 12
-
-        # Create pixmap with extra space for shadow
-        pixmap = QPixmap(total_width + 4, text_height + 4)
-        pixmap.fill(Qt.GlobalColor.transparent)
-
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        # Draw shadow (offset by 2px)
-        shadow_rect = QRect(2, 2, total_width, text_height)
-        painter.setBrush(QColor(0, 0, 0, 60))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(shadow_rect, 6, 6)
-
-        # Draw main background
-        main_rect = QRect(0, 0, total_width, text_height)
-        painter.setBrush(QColor(theme_colors(self._list_dark_mode)["selection"]))
-        painter.drawRoundedRect(main_rect, 4, 4)
-
-        # Draw text
-        painter.setPen(QColor(255, 255, 255))
-        painter.setFont(font)
-        text_rect = QRect(12, 0, text_width, text_height)
-        painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, display_name)
-        painter.end()
-
-        drag.setPixmap(pixmap)
-        drag.setHotSpot(QPoint(total_width // 2, text_height // 2))
-        
-        self._click_timer.stop()
-        self._pending_click_name = None
-        try:
-            drag.exec(Qt.DropAction.MoveAction)
-        finally:
-            self._stop_drag_scroll()
-            self._clear_drag_hover()
-            self._drag_start_pos = None
-            self._drag_source_name = None
-            self._mouse_click_in_progress = False
 
     def _on_current_item_changed(self, current, previous):
         if self._refreshing or current is None:

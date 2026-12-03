@@ -2,6 +2,8 @@
 Update dialog UI for MakeProject.
 """
 
+from datetime import date
+
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QDialog,
@@ -10,10 +12,13 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QProgressBar,
     QPushButton,
+    QSizeGrip,
     QWidget,
 )
 
+from .. import __version__
 from .dialog_utils import style_default_dialog_button, style_dialog_message
+from .release_notes_view import ReleaseNotesBrowser
 from .title_bar import DialogTitleBar
 
 class UpdateDialog(QDialog):
@@ -21,12 +26,14 @@ class UpdateDialog(QDialog):
 
     update_requested = pyqtSignal()
 
-    def __init__(self, version: str, parent=None):
+    def __init__(self, version: str, parent=None, *, release_notes: str = "",
+                 current_version: str = "", published_at: str = ""):
         super().__init__(parent)
+        release_notes = release_notes if isinstance(release_notes, str) else ""
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setModal(True)
-        self.setMinimumWidth(420)
+        self.setMinimumSize(460, 250)
         self.setWindowTitle("Update available")
 
         self._is_updating = False
@@ -39,10 +46,31 @@ class UpdateDialog(QDialog):
         title_bar = DialogTitleBar("Update available", container)
         title_bar.close_clicked.connect(self.reject)
 
-        self.message_label = QLabel(
-            f"A new version ({version}) is available. Download and install?"
-        )
+        self.message_label = QLabel(f"MakeProject {version.lstrip('vV')} is available")
         style_dialog_message(self.message_label)
+
+        metadata = f"Installed version {current_version or __version__}"
+        try:
+            released = date.fromisoformat(published_at[:10])
+        except (ValueError, TypeError):
+            released = None
+        if released is not None:
+            metadata += f" · Released {released.isoformat()}"
+        self.version_label = QLabel(metadata)
+        self.version_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.version_label.setProperty("class", "muted")
+        self.version_label.setWordWrap(True)
+
+        notes_heading = QLabel("What’s new")
+        notes_heading.setProperty("class", "panelHeader")
+        self.notes_browser = ReleaseNotesBrowser()
+        self.notes_browser.setMinimumHeight(180)
+        self.notes_browser.set_notes(release_notes or "No release notes were provided for this version.")
+        self.notes_browser.setVisible(bool(release_notes.strip()))
+        self.notes_placeholder = QLabel("No release notes were provided for this version.")
+        self.notes_placeholder.setProperty("class", "muted")
+        self.notes_placeholder.setWordWrap(True)
+        self.notes_placeholder.setVisible(not release_notes.strip())
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
@@ -50,6 +78,7 @@ class UpdateDialog(QDialog):
 
         self.status_label = QLabel("")
         self.status_label.setProperty("class", "muted")
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.status_label.setWordWrap(True)
         self.status_label.setVisible(False)
 
@@ -66,6 +95,7 @@ class UpdateDialog(QDialog):
         buttons_layout.addStretch(1)
         buttons_layout.addWidget(self.update_button)
         buttons_layout.addWidget(self.cancel_button)
+        buttons_layout.addWidget(QSizeGrip(self), 0, Qt.AlignmentFlag.AlignBottom)
 
         container_layout = QVBoxLayout(container)
         container_layout.setContentsMargins(0, 0, 0, 0)
@@ -77,6 +107,10 @@ class UpdateDialog(QDialog):
         content.setContentsMargins(20, 20, 20, 18)
         content.setSpacing(12)
         content.addWidget(self.message_label)
+        content.addWidget(self.version_label)
+        content.addWidget(notes_heading)
+        content.addWidget(self.notes_browser, 1)
+        content.addWidget(self.notes_placeholder)
         content.addLayout(progress_layout)
         content.addSpacing(6)
         content.addLayout(buttons_layout)
@@ -91,6 +125,7 @@ class UpdateDialog(QDialog):
         self.update_button.clicked.connect(self._on_update_clicked)
         self.cancel_button.clicked.connect(self.reject)
         self.update_button.setFocus()
+        self.resize(620, 540 if release_notes.strip() else 290)
 
     def _on_update_clicked(self):
         if self._is_updating:
@@ -102,7 +137,6 @@ class UpdateDialog(QDialog):
         self.status_label.setVisible(True)
         self.set_status("Starting update...")
         self.layout().activate()
-        self.adjustSize()
         self.update_requested.emit()
 
     def set_status(self, message: str):

@@ -19,7 +19,7 @@ MakeProject is a macOS desktop app for building project folders from YAML templa
 - Context-aware autocomplete for YAML keywords, saved templates, and tokens
 - Background previews and generation with cancellation
 - **Keyboard shortcuts** - Cmd+Alt+Enter to generate, Cmd+P to search templates
-- Automatic update checks and in-app updater
+- Automatic update checks, release notes before installing, and offline version history
 - Quiet refinement interface with matching light/dark appearances and dialogs
 - Configurable template storage locations
 - Roadmap: https://otanan.notion.site/makeproject
@@ -31,6 +31,20 @@ MakeProject is a macOS desktop app for building project folders from YAML templa
 3. Launch the app.
 
 If the app is in a protected location, the updater will prompt you to move it to `~/Applications`.
+
+## Updates and what's new
+
+The update prompt shows your installed version, the available version, and the
+release notes from that GitHub release before you choose **Update**. If a release
+has no notes, the prompt says so; downloading and installing still works.
+
+Open **Help → What's New** at any time to browse the scrolling history included
+with your installed app. Releases are grouped under clear date headings, with
+the installed version marked. Search for a feature, fix, version, or date, or
+use the date shortcuts to jump through the history. **Cmd+F** focuses search;
+**Escape** clears a search before closing the window. The window is resizable.
+This works offline and includes the recorded changes from version 2.4.0 onward.
+The same history is maintained in [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -235,7 +249,10 @@ double-clicking the disclosure arrow, guide gutter, or count only toggles.
 Choose **New Folder** from a folder's context menu to create a subfolder,
 or right-click empty list space to
 create one at the root. Drag files or folders between folders in either library;
-drop on empty list space to move them back to the root. Folder moves preserve
+drop on empty list space to move them back to the root. During a drag, a shared
+tint marks the destination's direct file peers and a footer names the destination.
+Empty folders highlight their folder header; the New Template and New Folder
+buttons stay neutral and do not accept drops. Folder moves preserve
 unsaved drafts and the entire nested structure. Existing names are never replaced.
 New names receive keyboard focus with the suggested text selected. **Duplicate**
 opens the copy's name for editing; Escape keeps its automatically numbered name.
@@ -721,6 +738,31 @@ PYINSTALLER_CONFIG_DIR=_AI/pyinstaller-cache .venv/bin/python -m PyInstaller \
 Review artifacts, reproducible synthetic benchmarks, and optional layout
 sketches are in `_AI/`. Benchmark improvements describe their specific workloads,
 not a single whole-app performance multiplier.
+
+### Preparing release notes
+
+For each release:
+
+1. Update `__version__` in `makeproject/__init__.py` and add a matching entry at
+   the top of `CHANGELOG.md`, using `## [2.7.6] - 2026-12-02` as the heading format.
+   Describe user-visible changes under `### Added`, `### Improved`, or `### Fixed`.
+2. Run `make changelog-check`, then `make build`. A missing, empty, or invalid
+   current entry stops the build. The app bundles the full history, and the build
+   writes the current release description to `dist/RELEASE_NOTES.md`.
+3. Create the GitHub release with a matching version tag, put the contents of
+   `dist/RELEASE_NOTES.md` in its release description, and attach `MakeProject.zip`.
+   Keep that asset's exact name: the updater looks for it. The release description
+   is what existing installations display before updating.
+
+To prepare notes without rebuilding, run `make release-notes`. To extract a
+specific earlier version, run `make release-notes VERSION=2.7.5`. These commands
+only prepare local files; they do not publish a GitHub release.
+
+Custom build directories can generate notes beside their app bundle:
+
+```sh
+.venv/bin/python scripts/release_notes.py --output _AI/release/RELEASE_NOTES.md
+```
 
 ## Contributing
 

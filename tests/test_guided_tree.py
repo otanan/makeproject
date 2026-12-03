@@ -23,7 +23,9 @@ from makeproject.ui.panels import (
     ROLE_TREE_LAST_CHILD,
 )
 from makeproject.ui.template_items import FolderListItem, TemplateListItem
-from makeproject.ui.tree_rows import TREE_DISCLOSURE_SIZE, TREE_GAP, TREE_INDENT, tree_guide_color
+from makeproject.ui.tree_rows import (
+    TREE_DISCLOSURE_SIZE, TREE_GAP, TREE_INDENT, tree_drop_peer_color, tree_guide_color,
+)
 from test_library import StorageTestCase
 
 
@@ -136,7 +138,7 @@ class GuidedTreeTests(StorageTestCase):
                         APP.processEvents()
                         self.assertEqual(self.guide_sample(panel, path)[0], tree_guide_color(dark))
 
-    def test_drop_target_guides_use_selected_contrast_and_restore_selection_color(self):
+    def test_shared_drop_tint_keeps_guides_legible_and_restores_selection_color(self):
         for save, cls in (
             (library.save_file_template, FileTemplatesPanel),
             (library.save_project_template, ProjectTemplatesPanel),
@@ -157,7 +159,9 @@ class GuidedTreeTests(StorageTestCase):
                         APP.processEvents()
                         guide, background = self.guide_sample(panel, path)
                         self.assertEqual(guide, tree_guide_color(dark, selected=True))
-                        self.assertEqual(background, QColor(theme_colors(dark)["selection"]))
+                        expected = (QColor(theme_colors(dark)["selection"])
+                                    if item.data(ROLE_ITEM_TYPE) == "folder" else tree_drop_peer_color(dark))
+                        self.assertEqual(background, expected)
                         self.assertGreaterEqual(self.contrast_ratio(guide, background), 3)
                         panel._clear_drag_hover()
                         APP.processEvents()

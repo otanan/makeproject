@@ -8,6 +8,7 @@ import sys
 import shutil
 import tempfile
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Tuple, Callable
 from packaging import version
@@ -23,10 +24,21 @@ GITHUB_REPO = "otanan/makeproject"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
 
+@dataclass(frozen=True)
+class UpdateInfo:
+    """An installable release and the notes shown before downloading it."""
+
+    version: str
+    download_url: str
+    release_notes: str = ""
+    release_url: str = ""
+    published_at: str = ""
+
+
 class UpdateChecker(QThread):
     """Background thread to check for updates."""
     
-    update_available = pyqtSignal(str, str)  # new_version, download_url
+    update_available = pyqtSignal(object)  # UpdateInfo
     no_update = pyqtSignal()
     error = pyqtSignal(str)
     
@@ -34,8 +46,7 @@ class UpdateChecker(QThread):
         try:
             result = check_for_update()
             if result:
-                new_version, download_url = result
-                self.update_available.emit(new_version, download_url)
+                self.update_available.emit(result)
             else:
                 self.no_update.emit()
         except Exception as e:
@@ -136,10 +147,16 @@ def parse_version(version_str: str) -> version.Version:
     return version.parse(clean)
 
 
-def check_for_update() -> Optional[Tuple[str, str]]:
+def _release_text(data: dict, key: str) -> str:
+    """Optional GitHub metadata must not prevent an otherwise valid update."""
+    value = data.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def check_for_update() -> Optional[UpdateInfo]:
     """
     Check GitHub for a newer version.
-    Returns (new_version, download_url) if update available, None otherwise.
+    Return an installable release with its notes, or None when already current.
     """
     headers = {'Accept': 'application/vnd.github.v3+json'}
     with requests.get(GITHUB_API_URL, headers=headers, timeout=10) as response:
@@ -151,7 +168,13 @@ def check_for_update() -> Optional[Tuple[str, str]]:
     for asset in data.get('assets', []):
         url = asset.get('browser_download_url')
         if asset.get('name', '').lower() == 'makeproject.zip' and url:
-            return tag_name, url
+            return UpdateInfo(
+                version=tag_name,
+                download_url=url,
+                release_notes=_release_text(data, "body"),
+                release_url=_release_text(data, "html_url"),
+                published_at=_release_text(data, "published_at"),
+            )
     # GitHub's zipball is source code, not an installable application.
     raise RuntimeError("This release does not include MakeProject.zip.")
 

@@ -1,0 +1,153 @@
+# MakeProject changelog
+
+User-visible changes, newest first. This history starts with 2.4.0; entries
+through 2.7.5 were collected from the existing local release records.
+
+Every app version must have a dated entry here before it can be built. The
+release-notes command extracts that version's entry for the GitHub release.
+
+## [2.7.7] - 2026-12-02
+
+### Improved
+
+- Browse What's New as one scrolling history with clear date sections and individual version headings.
+- Search release notes by feature, fix, version, or date, and jump directly to a date.
+- The resizable history window follows the approved preview, with an installed-version marker and matching light and dark appearances.
+
+## [2.7.6] - 2026-12-02
+
+### Added
+
+- Read what's new in the update prompt before downloading and installing.
+- Open **Help → What's New** to browse the release history by version, even offline.
+
+### Improved
+
+- Update prompts show the installed and available versions together.
+- Release notes ship inside the app, and builds check that the current version has a changelog entry.
+
+## [2.7.5] - 2026-12-02
+
+### Improved
+
+- Dragging highlights the destination's file peers together and names the destination in a quiet footer.
+- Empty folders highlight their folder header, while the "Empty folder" label stays neutral.
+- A smaller, neutral drag label leaves the destination visible.
+
+### Fixed
+
+- New Template and New Folder buttons no longer highlight or accept dropped files.
+- Drag feedback follows the correct destination while the list scrolls under a stationary pointer.
+
+## [2.7.4] - 2026-12-02
+
+### Improved
+
+- New Project canopy app icon, with crisp macOS icon sizes for the Dock and Finder.
+
+## [2.7.3] - 2026-12-01
+
+### Fixed
+
+- Folder guide lines stay connected through expanded subfolders in the generated-files preview.
+- Guides remain readable on selected rows and drag destinations in both appearances.
+
+## [2.7.2] - 2026-11-30
+
+### Added
+
+- Click an error or warning's source location to open the relevant template at the reported line.
+
+### Improved
+
+- Error navigation reveals nested files and preserves drafts, focus, and undo history.
+- Nested template errors point to the innermost source, with original YAML line numbers.
+
+## [2.7.1] - 2026-11-30
+
+### Added
+
+- Choose **System**, **Light**, or **Dark** appearance in Settings. System follows macOS changes live.
+
+### Improved
+
+- Settings opens 40% larger, remains resizable, and fits smaller displays.
+
+### Fixed
+
+- The sidebar's color boundary now meets its resize divider without a contrasting strip.
+
+## [2.7.0] - 2026-11-30
+
+### Improved
+
+- Quiet refinement brings flat panes, restrained dividers, calmer colors, and consistent system typography.
+- Compact tabs, a top-toolbar Generate project action, and filename headers make the workspace easier to scan.
+- All six panel dividers remain resizable and remember their positions; the project sidebar can grow wider.
+- Settings and dialogs follow the same light and dark styling as the workspace.
+
+## [2.6.1] - 2026-11-30
+
+### Fixed
+
+- Autocomplete updates in place as you type without disappearing between keystrokes.
+- Folder renaming requires a quick double-click on its name or icon; slower clicks simply toggle the folder.
+- Disclosure arrows, guide gutters, and counts toggle folders without starting rename.
+
+## [2.6.0] - 2026-11-30
+
+### Added
+
+- Renaming or moving templates and folders updates their literal YAML references, including unsaved project drafts.
+- Empty folders show an indented **Empty folder** row.
+- Generated files use the same guided tree styling as the template libraries.
+
+### Improved
+
+- Folder toggles reuse existing rows for a faster response.
+- New names receive keyboard focus, and duplicating a template opens its suggested name for editing.
+
+### Fixed
+
+- New project templates include a working Contact Email field and an inline Python example.
+- Autocomplete leaves the current line visible and stays within the screen edges.
+- Mistyped template keywords show an actionable correction and source line.
+
+## [2.5.0] - 2026-11-30
+
+### Added
+
+- Preview SVGs, images, and PDFs in the file-template library and generated files.
+- Drag files and whole folders between nested folders in either template library.
+- Copy files and folders from Finder into File Templates, preserving originals and keeping both copies on name conflicts.
+- Right-click a folder to create a nested folder.
+
+### Improved
+
+- Single-click anywhere on a folder row to expand or collapse it.
+- File imports run in the background and preserve unnamed drafts.
+
+## [2.4.1] - 2026-11-30
+
+### Added
+
+- Guided folder trees with connecting lines, nested indentation, consistent icons, and recursive file counts.
+- Left and Right arrow navigation for folders and their children.
+
+### Fixed
+
+- Unsaved markers no longer shift filenames out of alignment.
+- Renaming nested folders preserves their parent path and descendant state.
+
+## [2.4.0] - 2026-11-29
+
+### Added
+
+- Context-aware autocomplete for YAML keywords, file and folder templates, project templates, tokens, and Python snippets.
+- Filename-aware syntax highlighting, local Find, and common VS Code editor shortcuts.
+- Inline Python expressions inside file templates, including spaced delimiters and nested braces.
+
+### Improved
+
+- Background previews and project generation, cancellation, library caching, and editing responsiveness.
+- Template writes, binary-file handling, and recovery from failed updates.

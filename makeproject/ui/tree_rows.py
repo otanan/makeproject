@@ -1,7 +1,9 @@
 """Shared geometry and lightweight painting for template library tree rows."""
 
-from PyQt6.QtCore import QEvent, QPointF, QSize, Qt
-from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPalette, QPen, QPolygonF
+from math import ceil, isfinite
+
+from PyQt6.QtCore import QEvent, QPointF, QRectF, QSize, Qt
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QStyle, QStyleOption, QWidget
 
 from ..constants import Dimensions
@@ -30,6 +32,49 @@ def tree_guide_color(dark_mode, selected=False):
 
 def tree_muted_color(dark_mode):
     return QColor(theme_colors(dark_mode)["muted"])
+
+
+def tree_drop_peer_color(dark_mode):
+    """The approved Shared tint stays softer than the active selection."""
+    return QColor("#2e3d38" if dark_mode else "#e1ede8")
+
+
+def create_tree_drag_pixmap(name, kind, dark_mode, font, device_pixel_ratio=1.0):
+    """Build a compact neutral label instead of dragging a selected-row image."""
+    ratio = float(device_pixel_ratio)
+    if not isfinite(ratio) or ratio <= 0:
+        ratio = 1.0
+    label_font = QFont(font)
+    label_font.setWeight(QFont.Weight.Normal)
+    metrics = QFontMetrics(label_font)
+    label = metrics.elidedText(name, Qt.TextElideMode.ElideMiddle, 240)
+    icon_size = 14
+    padding, gap = 6, 5
+    width = padding * 2 + icon_size + gap + metrics.horizontalAdvance(label)
+    height = max(icon_size, metrics.height()) + 8
+    pixmap = QPixmap(ceil(width * ratio), ceil(height * ratio))
+    pixmap.setDevicePixelRatio(ratio)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    colors = theme_colors(dark_mode)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(colors["sidebar"]))
+    painter.drawRoundedRect(QRectF(0, 0, width, height), 3, 3)
+    painter.save()
+    painter.translate(padding, (height - icon_size) / 2)
+    painter.scale(icon_size / TREE_ICON_SIZE, icon_size / TREE_ICON_SIZE)
+    paint_tree_icon(painter, kind, dark_mode=dark_mode)
+    painter.restore()
+    painter.setFont(label_font)
+    painter.setPen(QColor(colors["text"]))
+    painter.drawText(
+        QRectF(padding + icon_size + gap, 0, metrics.horizontalAdvance(label), height),
+        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+        label,
+    )
+    painter.end()
+    return pixmap
 
 
 def paint_tree_icon(painter, kind, *, expanded=False, unsaved=False, dark_mode=True):
@@ -112,6 +157,8 @@ class ElidedNameLabel(QLabel):
 
     def paintEvent(self, event):
         painter = QPainter(self)
+        if getattr(self, "_tree_drag_source", False):
+            painter.setOpacity(0.45)
         painter.setFont(self.font())
         painter.setPen(self.palette().color(QPalette.ColorRole.WindowText))
         text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self.contentsRect().width())
@@ -129,6 +176,7 @@ class TreeIcon(QWidget):
         self.expanded = False
         self.unsaved = False
         self.dark_mode = True
+        self.drag_source = False
 
     def set_dark_mode(self, dark_mode):
         self.dark_mode = dark_mode
@@ -144,6 +192,8 @@ class TreeIcon(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
+        if self.drag_source:
+            painter.setOpacity(0.45)
         paint_tree_icon(painter, self.kind, expanded=self.expanded,
                         unsaved=self.unsaved, dark_mode=self.dark_mode)
 
@@ -159,6 +209,8 @@ class GuidedTreeRow(QWidget):
         self._tree_ancestor_continuations = ()
         self._tree_selected = False
         self._tree_drop_target = False
+        self._tree_drop_peer = False
+        self._tree_drag_source = False
         self._dark_mode = True
 
     def set_tree_selected(self, selected):
@@ -167,6 +219,21 @@ class GuidedTreeRow(QWidget):
 
     def set_tree_drop_target(self, highlighted):
         self._tree_drop_target = bool(highlighted)
+        self.update()
+
+    def set_tree_drop_peer(self, highlighted):
+        self._tree_drop_peer = bool(highlighted)
+        self.update()
+
+    def set_tree_drag_source(self, dragged):
+        """Mute source contents without altering selection or branch guides."""
+        self._tree_drag_source = bool(dragged)
+        for label in self.findChildren(ElidedNameLabel):
+            label._tree_drag_source = self._tree_drag_source
+            label.update()
+        for icon in self.findChildren(TreeIcon):
+            icon.drag_source = self._tree_drag_source
+            icon.update()
         self.update()
 
     def set_tree_position(self, depth, *, ancestor_continuations=(), last_child=True):
@@ -199,12 +266,21 @@ class GuidedTreeRow(QWidget):
         option.initFrom(self)
         painter = QPainter(self)
         self.style().drawPrimitive(QStyle.PrimitiveElement.PE_Widget, option, painter, self)
+        if self._tree_drag_source:
+            surface = self.parentWidget() or self
+            painter.fillRect(self.rect(), surface.palette().color(QPalette.ColorRole.Window))
+        elif self._tree_drop_target:
+            colors = theme_colors(self._dark_mode)
+            painter.fillRect(self.rect(), QColor(colors["selection"]))
+            painter.fillRect(0, 0, 2, self.height(), QColor(colors["accent"]))
+        elif self._tree_drop_peer and not self._tree_selected:
+            painter.fillRect(self.rect(), tree_drop_peer_color(self._dark_mode))
         if self._tree_enabled:
             paint_tree_guides(
                 painter, self._tree_depth, self._tree_ancestor_continuations,
                 self._tree_last_child, folder=hasattr(self, "disclosure_btn"),
                 height=self.height(), dark_mode=self._dark_mode,
-                selected=self._tree_selected or self._tree_drop_target,
+                selected=self._tree_selected or self._tree_drop_target or self._tree_drop_peer,
             )
 
 

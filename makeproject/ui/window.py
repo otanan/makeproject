@@ -32,7 +32,7 @@ from ..template_engine import (
     DEFAULT_YAML, YAMLParseError,
     substitute_tokens, parse_template_metadata_with_error,
 )
-from .. import library
+from .. import __version__, library
 from .. import appearance
 from ..preview import PreviewController, PreviewRequest
 from ..generation import GenerationJob
@@ -41,6 +41,7 @@ from ..diagnostics import SourceLocation
 from ..updater import (
     UpdateChecker,
     UpdateDownloader,
+    UpdateInfo,
     cleanup_updates,
     get_app_path,
     relaunch_app,
@@ -53,6 +54,7 @@ from .panels import (
 )
 from .editors import CodeEditor
 from .update_dialog import UpdateDialog
+from .changelog_dialog import ChangelogDialog
 from .template_paths_dialog import TemplatePathsDialog
 from .unsaved_changes_dialog import UnsavedChangesDialog
 from .empty_title_dialog import EmptyTitleDialog
@@ -101,6 +103,7 @@ class MakeProjectWindow(QMainWindow):
         self._history_index = 0
         self._history_suspended = False
         self._update_dialog = None
+        self._changelog_dialog = None
         self._force_quit = False
         self._project_template_drafts = {}
         self._completion_catalog = CompletionCatalog()
@@ -228,6 +231,9 @@ class MakeProjectWindow(QMainWindow):
         update_action = QAction("Check for Updates...", self)
         update_action.triggered.connect(lambda: self._check_for_updates(manual=True))
         help_menu.addAction(update_action)
+        whats_new_action = QAction("What's New...", self)
+        whats_new_action.triggered.connect(self._show_changelog)
+        help_menu.addAction(whats_new_action)
 
         # Font size shortcuts (Cmd+/Cmd- on macOS, Ctrl+/Ctrl- on other platforms)
         increase_font_action = QAction("Increase Font Size", self)
@@ -2038,7 +2044,7 @@ class MakeProjectWindow(QMainWindow):
             return
         self.update_checker = UpdateChecker()
         self.update_checker.update_available.connect(
-            lambda v, u: self._on_update_available(v, u, manual)
+            lambda info: self._on_update_available(info, manual)
         )
         self.update_checker.no_update.connect(
             lambda: self._on_no_update(manual)
@@ -2046,22 +2052,34 @@ class MakeProjectWindow(QMainWindow):
         self.update_checker.error.connect(
             lambda e: self._on_update_error(e, manual)
         )
-        self.update_checker.start()
-
         if manual:
             self._show_status("Checking for updates...")
+        self.update_checker.start()
 
-    def _on_update_available(self, version: str, url: str, manual: bool):
+    def _on_update_available(self, info: UpdateInfo, manual: bool):
         """Handle the update-available flow."""
+        if manual:
+            self._clear_status()
         if self._update_dialog:
             self._update_dialog.close()
 
-        self._update_dialog = UpdateDialog(version, self)
+        self._update_dialog = UpdateDialog(
+            info.version, self, current_version=__version__,
+            release_notes=info.release_notes, published_at=info.published_at,
+        )
         self._update_dialog.update_requested.connect(
-            lambda: self._download_update(url)
+            lambda: self._download_update(info.download_url)
         )
         self._update_dialog.rejected.connect(self._on_update_dialog_closed)
         self._update_dialog.open()
+
+    def _show_changelog(self):
+        """Keep the installed release history available without a network check."""
+        if self._changelog_dialog is None:
+            self._changelog_dialog = ChangelogDialog(self)
+        self._changelog_dialog.show()
+        self._changelog_dialog.raise_()
+        self._changelog_dialog.activateWindow()
 
     def _on_update_dialog_closed(self):
         self._update_dialog = None
