@@ -2,6 +2,8 @@
 
 MakeProject is a macOS desktop app for building project folders from YAML templates and reusable file templates. It is designed for fast iteration: define a structure once, then generate complete projects with tokens and content templates.
 
+MakeProject 3 uses a Tauri desktop shell, a React/Monaco interface, and a bundled Python generation engine. The previous PyQt implementation remains in this repository for reference and migration verification.
+
 ## Features
 
 - Project templates stored as YAML files
@@ -21,14 +23,17 @@ MakeProject is a macOS desktop app for building project folders from YAML templa
 - **Keyboard shortcuts** - Cmd+Alt+Enter to generate, Cmd+P to search templates
 - Automatic update checks, release notes before installing, and offline version history
 - Quiet refinement interface with matching light/dark appearances and dialogs
-- Configurable template storage locations
+- One movable library folder with first-run import of older template locations
+- Searchable token library and a collapsible resource panel (Cmd+J)
 - Roadmap: https://otanan.notion.site/makeproject
 
 ## Install (macOS)
 
-1. Download the latest `MakeProject.zip` from the Releases page.
+Requires an Apple silicon Mac with macOS 11 or newer. Safari 14.1 or newer supplies the required system WebKit runtime; install available Safari updates on older macOS versions.
+
+1. Download the latest `MakeProject.zip` from the [Releases page](https://github.com/otanan/makeproject/releases/latest).
 2. Unzip and move `MakeProject.app` to `~/Applications` for automatic updates.
-3. Launch the app.
+3. Launch the app. On first launch, choose the library to import; originals remain in place.
 
 If the app is in a protected location, the updater will prompt you to move it to `~/Applications`.
 
@@ -64,6 +69,7 @@ The same history is maintained in [CHANGELOG.md](CHANGELOG.md).
 | Cmd+G / Cmd+Shift+G | Next / previous editor search match |
 | Cmd+P | Search project templates |
 | Cmd+N | New project template; preserve the previous draft |
+| Cmd+J | Collapse or reopen File templates / Custom tokens |
 | Cmd+S | Save the focused template or token |
 | Cmd+Z / Cmd+Shift+Z | Undo / redo in the focused text field or editor |
 | Ctrl+Space | Show suggestions in the focused editor |
@@ -79,8 +85,7 @@ The same history is maintained in [CHANGELOG.md](CHANGELOG.md).
 Find supports Enter/Shift+Enter, wraps at the document boundaries, and closes
 with Escape. Cmd+Enter still generates when focus is outside a code editor.
 These are common [VS Code macOS bindings](https://code.visualstudio.com/shortcuts/keyboard-shortcuts-macos.pdf),
-not the full VS Code command set: multi-cursor editing and regex replacement are
-not implemented. Syntax highlighting is selected from the file template's name
+including multi-cursor editing and regular-expression find/replace. Syntax highlighting is selected from the file template's name
 and also appears in generated text previews.
 
 ## Autocomplete
@@ -121,13 +126,12 @@ Details versus the generated preview, each resource tree versus its editor,
 and the generated file tree versus its content preview. All six splitter
 positions are remembered. The project sidebar can grow beyond 300 pixels.
 
-Open **Settings… → General → Appearance** to choose **System**, **Light**, or
+Open **Settings… → Appearance** to choose **System**, **Light**, or
 **Dark**. System follows macOS appearance changes while the app is open.
 **View → Dark Mode** switches to an explicit light or dark appearance.
 Settings and confirmation dialogs share the workspace's colors and controls.
 Appearance and font changes preview immediately; Cancel restores the previous
-settings. The Settings window opens at 1064 × 700 pixels (limited by available
-screen space) and remains resizable. Existing saved font sizes and panel
+settings. The Settings panel is resizable and remembers its size. Existing saved font sizes and panel
 positions are preserved.
 
 Errors and missing-template warnings above **Generated files** include an
@@ -422,22 +426,19 @@ Generation captures the current YAML, title, and custom-field values when you
 start it. Referenced template files, saved custom tokens, and Python settings are
 read during rendering, so finish saving those before starting generation.
 
-## Template Locations
+## Library location and upgrading
 
-You can change where project templates and file templates are stored:
+MakeProject 3 keeps project templates, file templates (including binary assets), custom tokens, Python settings, recovery drafts, and backups in one library. The default root is:
 
-- Open "Preferences..." in the MakeProject menu on macOS.
-- Choose new folders and optionally move existing templates.
-
-Default locations:
-
+```text
+~/Library/Application Support/MakeProject Library
 ```
-Project templates:
-~/Library/Application Support/MakeProject/project_templates
 
-File templates:
-~/Library/Application Support/MakeProject/file_templates
-```
+Use **Settings → Library** to move the library or open an existing one. Its current location is shown there. Do not rename internal metadata files or combine two libraries by copying their metadata over one another.
+
+When no new-format production library exists, the first-run screen detects older MakeProject and Lab libraries. It shows the source folders and template counts before copying. Choose **MakeProject Lab** if that is where you have been doing your latest work; choose the older MakeProject library otherwise. The import includes configured custom template paths, custom tokens, Python preferences, and supported appearance/editor settings. Older single-YAML file-template collections are supported too. Originals are kept in place, and migration provenance and original preferences are archived in the destination for recovery. Missing or unreadable sources stop the import with an actionable error.
+
+Existing production libraries reopen directly. Import is not a continuing sync: changes made afterward in PyQt or Lab do not alter the production library. Keep those apps and source folders until you have verified your templates and generated output. Opaque Qt window geometry cannot be reused by Tauri; the new workspace starts with its own layout.
 
 ## Examples
 
@@ -716,53 +717,27 @@ This generates a complete LaTeX report with figures (binary files copied as-is),
 
 ## Development and verification
 
-```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python main.py
-QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v
-```
-
-The tests isolate storage from your personal library. To try the app with a
-separate library, set `MAKEPROJECT_DATA_DIR` to a directory of your choice.
-`_AI/smoke_app.py` uses a temporary library and captures the full window in both
-themes; pass `--native` to exercise the macOS Cocoa platform plugin.
-
-Build a separate local app without replacing an installed copy:
+The production app lives in [`desktop/`](desktop/). See [desktop/README.md](desktop/README.md) for build requirements, isolated test commands, packaging, and the migration/release checklist. The root `makeproject/` Python package and `main.py` retain the legacy PyQt implementation for comparison; they are not the production entry point.
 
 ```sh
-PYINSTALLER_CONFIG_DIR=_AI/pyinstaller-cache .venv/bin/python -m PyInstaller \
-    --distpath _AI/dist --workpath _AI/build --noconfirm MakeProject.spec
+make install                 # Install frontend dependencies
+make run                     # Run the native Tauri app in development
+make test                    # Backend regression tests
+make test-browser            # Browser tests against an isolated running test server
+make build                   # Build a local app; never installs or publishes
+make changelog-check
+make release-notes
 ```
 
-Review artifacts, reproducible synthetic benchmarks, and optional layout
-sketches are in `_AI/`. Benchmark improvements describe their specific workloads,
-not a single whole-app performance multiplier.
+Use `MAKEPROJECT_LIBRARY_DIR` to isolate the Tauri library. The historical `MAKEPROJECT_LAB_DATA_DIR` alias remains supported by test harnesses. Do not use `MAKEPROJECT_DATA_DIR` for the Tauri shell: the legacy generation engine uses that name internally for temporary render data. Browser previews use a separate **MakeProject Browser** library. First-run legacy discovery is enabled by the production native host; tests enable it explicitly only with fixture paths.
 
-### Preparing release notes
+The previous Python regression suite remains available via `make test-legacy`; `make run-legacy` launches the original GUI. Review artifacts, test reports, and local build packages belong in `_AI/`.
 
-For each release:
+### Release notes and updates
 
-1. Update `__version__` in `makeproject/__init__.py` and add a matching entry at
-   the top of `CHANGELOG.md`, using `## [2.7.6] - 2026-12-02` as the heading format.
-   Describe user-visible changes under `### Added`, `### Improved`, or `### Fixed`.
-2. Run `make changelog-check`, then `make build`. A missing, empty, or invalid
-   current entry stops the build. The app bundles the full history, and the build
-   writes the current release description to `dist/RELEASE_NOTES.md`.
-3. Create the GitHub release with a matching version tag, put the contents of
-   `dist/RELEASE_NOTES.md` in its release description, and attach `MakeProject.zip`.
-   Keep that asset's exact name: the updater looks for it. The release description
-   is what existing installations display before updating.
+Keep versions aligned in `desktop/package.json`, its lockfile, `desktop/src-tauri/Cargo.toml`, its lockfile, `desktop/src-tauri/tauri.conf.json`, and `desktop/src/releases.ts`. Add a dated entry to `CHANGELOG.md`; `make release-notes` extracts the current production entry. The frozen PyQt package version remains 2.7.7.
 
-To prepare notes without rebuilding, run `make release-notes`. To extract a
-specific earlier version, run `make release-notes VERSION=2.7.5`. These commands
-only prepare local files; they do not publish a GitHub release.
-
-Custom build directories can generate notes beside their app bundle:
-
-```sh
-.venv/bin/python scripts/release_notes.py --output _AI/release/RELEASE_NOTES.md
-```
+The release pipeline produces exactly one ZIP, **MakeProject.zip**, for the legacy updater, plus the signed **MakeProject.app.tar.gz** and **latest.json** manifest for Tauri. Older deployed versions select the first ZIP asset, so do not add another ZIP to the release. Public updater signing keys belong in source; private signing keys must stay outside the repository and have a separate secure backup. See [desktop/RELEASING.md](desktop/RELEASING.md) before publishing.
 
 ## Contributing
 

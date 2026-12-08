@@ -1,0 +1,16 @@
+.update-panel {display: flex; flex-direction: column; min-height: 0; gap: 20px;}
+.update-version {display: flex; justify-content: space-between; gap: 16px; color: var(--muted); font-size: .92em;}
+.update-summary h3 {font-size: 1.15em; font-weight: 500; margin: 0 0 8px;}
+.update-summary p, .update-blocked, .update-footnote, .update-backup {color: var(--muted); line-height: 1.65; margin: 0;}
+.update-release {min-height: 0; border-top: 1px solid var(--line); padding-top: 18px;}
+.update-release header {display: flex; justify-content: space-between; align-items: baseline; gap: 16px; margin-bottom: 12px;}
+.update-release h3 {font-weight: 500; margin: 0;}
+.update-release time {color: var(--muted); font-size: .92em;}
+.update-notes {white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; color: var(--muted); max-height: 300px; overflow-y: auto; padding-right: 10px; scrollbar-gutter: stable;}
+.update-notes:focus-visible {outline: 1px solid var(--accent); outline-offset: 4px;}
+.update-progress {display: grid; gap: 9px; color: var(--muted); font-size: .92em;}
+.update-progress progress {width: 100%; height: 5px; accent-color: var(--accent);}
+.update-progress span {font-variant-numeric: tabular-nums;}
+.update-actions {display: flex; justify-content: flex-end; gap: 10px;}
+.update-footnote {font-size: .9em;}
+.update-backup {font-size: .9em; overflow-wrap: anywhere;}

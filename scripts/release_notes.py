@@ -2,6 +2,7 @@
 """Validate the changelog or prepare a GitHub release body without publishing."""
 
 import argparse
+import json
 from pathlib import Path
 import sys
 
@@ -9,13 +10,13 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from makeproject import __version__
+APP_VERSION = json.loads((ROOT / "desktop/package.json").read_text())["version"]
 from makeproject.changelog import parse_changelog, release_for_version
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default=__version__, help="Release version (defaults to the app version)")
+    parser.add_argument("--version", default=APP_VERSION, help="Release version (defaults to the app version)")
     parser.add_argument("--changelog", type=Path, default=ROOT / "CHANGELOG.md", help="Changelog source")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--check", action="store_true", help="Only validate history and the requested release")

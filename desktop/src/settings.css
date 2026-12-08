@@ -1,0 +1,102 @@
+/* Keep the shared quiet surfaces; typography scales independently from Monaco. */
+body {font-size: var(--ui-font-size, 12px);}
+.app h2 {font-size: calc(var(--ui-font-size, 12px) + 5px);}
+.app h3, .app .editor-heading strong, .app .toast {font-size: var(--ui-font-size, 12px);}
+.app .text-button, .app .section-heading .muted, .app .search input, .app .tree-count,
+.app .drop-caption, .app .editor-heading,
+.app .detail-fields label, .app .detail-fields input, .app .error-link,
+.app .media-preview span, .app .media-preview > p, .app .settings-row p,
+.app .segmented button, .app .dialog-footer > span, .app .shortcut-grid,
+.app .prototype-scope, .app .library-error, .app .demo-banner,
+.app .settings-block > p, .app .settings-block textarea,
+.app .entry-location {font-size: calc(var(--ui-font-size, 12px) - 1px);}
+.app .prototype-label, .app .library-caption, .app .statusbar,
+.app .details-description, .app .library-location {font-size: calc(var(--ui-font-size, 12px) - 2px);}
+.app .library-caption span {font-size: calc(var(--ui-font-size, 12px) - 3px);}
+.app .name-label input {font-size: calc(var(--ui-font-size, 12px) + 1px);}
+.tree-context-menu > button {font-size: var(--ui-font-size, 12px);}
+.tree-context-menu .menu-shortcut {font-size: calc(var(--ui-font-size, 12px) - 2px);}
+.app .tree-row {height: max(29px, calc(var(--ui-font-size, 12px) + 17px));}
+.app .detail-fields label {grid-template-columns: max(63px, calc(var(--ui-font-size, 12px) * 5.25)) minmax(0, 1fr);}
+dialog.settings-dialog, dialog.release-history-dialog {width: 760px; overflow: hidden;}
+.settings-dialog > .dialog-inner, .release-history-dialog > .dialog-inner {
+    height: min(820px, calc(100vh - 62px));
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+}
+.settings-dialog .dialog-heading, .settings-dialog .dialog-footer,
+.release-history-dialog .dialog-heading, .release-history-dialog .dialog-footer {flex: none;}
+.settings-panel {overflow: auto; min-height: 0; flex: 1; padding-right: 8px; scrollbar-gutter: stable;}
+.settings-panel > .dialog-intro {margin-bottom: 20px;}
+.settings-section {padding: 20px 0; border-top: 1px solid var(--line);}
+.settings-section-heading {color: var(--muted); font-weight: 500; margin-bottom: 4px;}
+.settings-panel .settings-row {border: 0; padding: 13px 0;}
+.settings-panel .settings-row:last-child {padding-bottom: 0;}
+.settings-panel .settings-row p {max-width: 350px; line-height: 1.6;}
+.settings-panel .settings-block {border: 0; padding: 13px 0 0;}
+.settings-panel .settings-block + .settings-block {padding-top: 20px;}
+.settings-panel .settings-block > p {line-height: 1.6;}
+.settings-preamble-editor {height: 220px; min-height: 140px; max-height: 560px; resize: vertical; overflow: hidden; border-radius: 4px; background: var(--bg);}
+.settings-preamble-editor:focus-within {outline: 1px solid var(--accent); outline-offset: 1px;}
+.settings-path-control {display: flex; gap: 8px; min-width: 0;}
+.settings-path-control input {flex: 1; width: 100%;}
+.settings-library-location {display: flex; align-items: flex-start; gap: 16px;}
+.settings-library-location code {flex: 1; color: var(--muted); overflow-wrap: anywhere; line-height: 1.65; padding: 4px 0;}
+.settings-library-change {min-width: 0; border: 0; padding: 0; margin: 24px 0 9px;}
+.settings-library-change legend {font-weight: 500; padding: 0; margin-bottom: 13px;}
+.settings-library-path-label {display: block; color: var(--muted); margin-bottom: 7px; font-size: .92em;}
+.settings-library-default {margin: 8px 0 0; padding: 2px 0;}
+.settings-library-modes {display: grid; gap: 15px; margin: 19px 0;}
+.settings-library-mode {display: flex; align-items: flex-start; gap: 10px; cursor: pointer;}
+.settings-library-mode > input {flex: none; width: 14px; height: 14px; margin: 2px 0 0; padding: 0; accent-color: var(--accent);}
+.settings-library-mode > span {display: grid; gap: 4px; min-width: 0;}
+.settings-library-mode strong {font-weight: 500;}
+.settings-library-mode > span > span {font-size: .92em; line-height: 1.6; color: var(--muted);}
+.settings-library-apply {display: flex; align-items: center; justify-content: space-between; gap: 12px;}
+.settings-library-apply > span {font-size: .92em; line-height: 1.6; color: var(--muted);}
+.settings-library-change:disabled .settings-library-mode {cursor: default;}
+.settings-library-change:disabled .settings-library-mode strong {color: var(--muted);}
+.settings-panel .form-error {margin-bottom: 15px;}
+.settings-panel .font-control output {width: 3.2em;}
+.release-history {min-height: 0; display: flex; flex-direction: column; flex: 1;}
+.release-channel {display: flex; flex-wrap: wrap; gap: 8px 20px; justify-content: space-between; color: var(--muted); font-size: .92em; margin: 3px 0 8px;}
+.release-history > .dialog-intro {margin-bottom: 18px;}
+.release-timeline {min-height: 0; flex: 1; overflow: auto; padding-right: 12px; scrollbar-gutter: stable;}
+.release-timeline:focus-visible {outline: 2px solid var(--accent); outline-offset: -2px;}
+.release-date-group {border-top: 1px solid var(--line); margin-top: 22px; padding-top: 18px;}
+.release-date-group:first-child {margin-top: 0;}
+.release-date {color: var(--muted); font-weight: 500; margin-bottom: 17px;}
+.release-entry {padding: 0 0 22px;}
+.release-entry + .release-entry {padding-top: 18px; border-top: 1px solid color-mix(in srgb, var(--line) 50%, transparent);}
+.release-entry header {display: flex; flex-wrap: wrap; align-items: baseline; gap: 7px 12px;}
+.release-entry header h3 {flex: 1; min-width: 200px;}
+.release-version {font-variant-numeric: tabular-nums; color: var(--muted); font-size: .92em;}
+.release-current {color: var(--accent); font-size: .85em;}
+.release-entry ul {margin: 11px 0 0; padding-left: 17px; color: var(--muted); line-height: 1.7;}
+.release-entry li + li {margin-top: 5px;}
+.release-status {color: var(--muted); font-size: .92em; line-height: 1.6; padding-top: 16px; flex: none;}
+@media (max-width: 700px) {
+    .settings-panel .settings-row {align-items: flex-start; flex-wrap: wrap; gap: 10px;}
+    .settings-path-control, .settings-library-location {flex-wrap: wrap;}
+    .settings-path-control input {flex-basis: 100%;}
+    .settings-library-apply {align-items: flex-start; flex-wrap: wrap;}
+}
+
+.release-search {display: flex; align-items: center; gap: 8px; margin-bottom: 8px;}
+.release-search input {flex: 1; min-width: 0;}
+.release-dates {display: flex; flex: none; gap: 8px; overflow-x: auto; padding: 0 0 12px; margin-bottom: 8px;}
+.release-dates button {white-space: nowrap; font-size: 12px;}
+.release-empty {padding: 24px 0; color: var(--muted);}
+.migration-options {border: 0; padding: 0; margin: 16px 0; display: grid; gap: 10px;}
+.migration-options legend {font-weight: 600; padding: 0 0 10px;}
+.migration-option {display: flex; gap: 12px; padding: 16px; border: 1px solid var(--line); border-radius: 7px; cursor: pointer;}
+.migration-option.selected {border-color: var(--accent); background: var(--selection);}
+.migration-option > input {flex: none; align-self: start; margin: 4px 0; accent-color: var(--accent);}
+.migration-option-content {min-width: 0; display: grid; gap: 7px; font-size: 13px; color: var(--muted);}
+.migration-option-content > strong {font-size: 14px; color: var(--text);}
+.migration-recommended {display: inline-block; margin-left: 12px; font-size: 11px; font-weight: 500; color: var(--accent);}
+.migration-path {display: grid; gap: 2px; font-size: 12px;}
+.migration-path code, .migration-destination code {overflow-wrap: anywhere; color: var(--text);}
+.migration-warning {color: var(--text);}
+.migration-destination {display: grid; gap: 6px; font-size: 12px; color: var(--muted); margin: 16px 0;}

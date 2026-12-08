@@ -1,0 +1,36 @@
+{
+    "source": "../../makeproject (legacy engine in this repository)",
+    "files": {
+        "__init__.py": {
+            "source_sha256": "8a8cfdf9815d1812068a20466c84c59ea8711d41b730f1f429b1c3bb320659c3",
+            "vendor_sha256": "8a8cfdf9815d1812068a20466c84c59ea8711d41b730f1f429b1c3bb320659c3",
+            "extraction": false
+        },
+        "constants.py": {
+            "source_sha256": "2e2a0cb0ac8f2e70231b6d66fd9a9896cd72a9aa69fbf6f0f07845d2ebd4eb62",
+            "vendor_sha256": "2e2a0cb0ac8f2e70231b6d66fd9a9896cd72a9aa69fbf6f0f07845d2ebd4eb62",
+            "extraction": false
+        },
+        "library.py": {
+            "source_sha256": "f5a613e6f9fcf84eb0bb755283b167af457500705cde9d9cdf96223aadecf5bb",
+            "vendor_sha256": "f5a613e6f9fcf84eb0bb755283b167af457500705cde9d9cdf96223aadecf5bb",
+            "extraction": false
+        },
+        "template_engine.py": {
+            "source_sha256": "a8a3ce4b80859aa05420643f424a93f89ac15884d3d6d1626711ce3ec5cf07b0",
+            "vendor_sha256": "a8a3ce4b80859aa05420643f424a93f89ac15884d3d6d1626711ce3ec5cf07b0",
+            "extraction": false
+        },
+        "refactoring.py": {
+            "source_sha256": "9097457b2e53162e3ed97cd399fd36041808c630d558e659273bd5d1c14bb1e6",
+            "vendor_sha256": "9097457b2e53162e3ed97cd399fd36041808c630d558e659273bd5d1c14bb1e6",
+            "extraction": false
+        },
+        "preview.py": {
+            "source_sha256": "9e7fa61c737e0685cc082cc822bcf1367aede346e6ee637fef101f3b7a7e5278",
+            "vendor_sha256": "ac5b6e8092d9165aa15c2c0f4004dfe715da15d4b01be14f91e2c094908c67c4",
+            "extraction": true,
+            "adaptation": "Qt-free extraction; missing-reference lookup normalizes YAML suffixes, relative prefixes, case and Unicode spelling to match the macOS library."
+        }
+    }
+}

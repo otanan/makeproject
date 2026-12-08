@@ -1,0 +1,36 @@
+/* Option A uses the same list/editor surfaces as File templates. */
+.library-grid.token-library {grid-template-columns: minmax(160px, min(var(--token-list-width), 60%)) 1px minmax(0, 1fr);}
+.token-sidebar {padding-bottom: 0;}
+.token-index {overflow: auto; min-height: 0; flex: 1; scrollbar-gutter: stable; padding-bottom: 8px;}
+.token-index-row {height: max(29px, calc(var(--ui-font-size, 12px) + 17px)); padding: 0 8px; display: flex; align-items: center; gap: 12px; cursor: default; white-space: nowrap; outline-offset: -2px;}
+.token-index-row:hover {background: var(--field);}
+.token-index-row:focus-visible {outline: 2px solid var(--accent);}
+.token-index-row.selected {background: var(--selection);}
+.token-name {flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;}
+.token-kind {font-size: calc(var(--ui-font-size, 12px) - 2px); color: var(--muted); flex: none;}
+.token-detail .editor-heading.token-detail-heading {height: max(35px, calc(var(--ui-font-size, 12px) * 1.5 + 12px)); min-height: max(35px, calc(var(--ui-font-size, 12px) * 1.5 + 12px)); padding-right: 10px;}
+.token-detail-heading strong {flex: 1;}
+.token-detail-heading select {font-size: calc(var(--ui-font-size, 12px) - 1px); border: 0; background: transparent; color: var(--muted); max-width: 90px; padding: 4px; border-radius: 4px;}
+.token-detail-heading select:hover {background: var(--field);}
+.token-detail-heading .more-button {font-size: 21px; line-height: 18px; padding: 0 5px; margin-left: 0; color: var(--muted); overflow: visible;}
+.token-footer {height: max(34px, calc(var(--ui-font-size, 12px) * 1.5 + 8px)); flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 15px; font-size: calc(var(--ui-font-size, 12px) - 1px); color: var(--muted);}
+.token-footer > span {overflow: hidden; text-overflow: ellipsis; white-space: nowrap;}
+.token-footer button {white-space: nowrap;}
+.token-footer code {font-size: inherit;}
+.token-single-editor {padding-top: 0;}
+.token-sidebar .library-actions {align-items: center; gap: 8px;}
+.index-count {min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: auto; font-size: calc(var(--ui-font-size, 12px) - 1px); color: var(--muted); padding-right: 8px;}
+.index-empty {padding: 12px 8px; color: var(--muted); display: flex; flex-direction: column; gap: 8px; align-items: start;}
+.token-editor-empty {flex: 1; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 12px; color: var(--muted);}
+.token-context-menu {position: fixed; min-width: 180px; padding: 5px; border: 1px solid var(--line); background: var(--chrome); box-shadow: 0 8px 30px #0003; border-radius: 7px; z-index: 30;}
+.token-context-menu button {display: block; width: 100%; padding: 7px 10px; text-align: left;}
+.token-context-menu button:hover, .token-context-menu button:focus-visible {background: var(--selection);}
+.token-save-note {margin-top: 8px;}
+
+.token-detail {container-type: inline-size;}
+.token-copy-icon {display: none;}
+@container (max-width: 260px) {
+    .token-copy-label {display: none;}
+    .token-copy-icon {display: inline-flex;}
+    .token-footer {padding-right: 10px; gap: 6px;}
+}

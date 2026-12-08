@@ -1,0 +1,13 @@
+[package]
+name = "makeproject-update-verifier"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Keep cryptography aligned with tauri-plugin-updater 2.14.1. This headless
+# release tool is deliberately separate from the application dependency graph.
+[dependencies]
+base64 = "=0.23.1"
+minisign-verify = "=0.3.0"
+semver = "=1.0.28"
+serde_json = "=1.0.154"

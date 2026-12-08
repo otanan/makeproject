@@ -1,0 +1,18 @@
+.tree-row .tree-label {display: flex; align-items: center; gap: 6px; min-width: 0;}
+.tree-label > svg {flex: none; color: var(--muted);}
+.tree-row.selected .tree-label > svg {color: var(--text);}
+.guided-tree.is-dragging .tree-row:not(.drop-target), .guided-tree.is-dragging .tree-row:not(.drop-target):hover {background: transparent;}
+.guided-tree.is-dragging .tree-row.drop-target {background: var(--selection);}
+.guided-tree.is-dragging .tree-row.drop-target .tree-guides {--pipe: var(--selected-pipe);}
+.guided-tree.is-dragging .tree-row.drag-source {opacity: .45;}
+.guided-tree.is-dragging .tree-row {cursor: default;}
+.guided-tree .drop-caption {pointer-events: none;}
+.tree-context-menu {position: fixed; z-index: 1000; min-width: 210px; padding: 5px; background: var(--chrome); color: var(--text); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 28px #0004; user-select: none;}
+.tree-context-menu > button {display: flex; align-items: center; justify-content: space-between; gap: 24px; width: 100%; padding: 7px 10px; border: 0; border-radius: 4px; text-align: left; background: transparent; color: inherit; font-size: 12px; font-weight: 400;}
+.tree-context-menu > button:hover, .tree-context-menu > button:focus-visible {background: var(--selection); outline: none;}
+.tree-context-menu > button.menu-separated {margin-top: 7px; position: relative;}
+.tree-context-menu > button.menu-separated::before {content: ''; position: absolute; left: 4px; right: 4px; top: -4px; height: 1px; background: var(--line); pointer-events: none;}
+.tree-context-menu .menu-shortcut {font-size: 10px; color: var(--muted);}
+
+.tree-drag-ghost {position: fixed; top: 0; left: 0; z-index: 900; pointer-events: none; display: flex; align-items: center; gap: 7px; max-width: 300px; padding: 6px 10px; border-radius: 5px; background: var(--chrome); color: var(--text); box-shadow: 0 3px 12px #0003; opacity: .92;}
+.tree-drag-ghost > span {overflow: hidden; white-space: nowrap; text-overflow: ellipsis;}

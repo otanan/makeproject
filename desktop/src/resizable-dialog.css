@@ -1,0 +1,12 @@
+dialog.resizable-dialog {position: fixed; overflow: hidden; box-sizing: border-box;}
+dialog.resizable-dialog > .dialog-inner {height: 100%; min-height: 0; display: flex; flex-direction: column;}
+.resizable-dialog .dialog-heading, .resizable-dialog .dialog-footer {flex: none;}
+.dialog-resize-handle {position: absolute; z-index: 2; padding: 0; border: 0; border-radius: 0; background: transparent; touch-action: none; user-select: none;}
+.dialog-resize-handle:hover {background: transparent;}
+.dialog-resize-handle:focus-visible {outline: 2px solid var(--accent); outline-offset: -2px;}
+.dialog-resize-width {right: 0; top: 12px; bottom: 22px; width: 7px; cursor: ew-resize;}
+.dialog-resize-height {bottom: 0; left: 12px; right: 22px; height: 7px; cursor: ns-resize;}
+.dialog-resize-both {right: 0; bottom: 0; width: 22px; height: 22px; cursor: nwse-resize; color: var(--muted);}
+.dialog-resize-both svg {position: absolute; right: 5px; bottom: 5px; width: 12px; height: 12px; opacity: .6;}
+.dialog-resize-both:hover svg, .dialog-resize-both:focus-visible svg {opacity: 1;}
+dialog.settings-dialog.resizable-dialog .dialog-footer {flex-wrap: wrap; row-gap: 8px;}

@@ -6,6 +6,32 @@ through 2.7.5 were collected from the existing local release records.
 Every app version must have a dated entry here before it can be built. The
 release-notes command extracts that version's entry for the GitHub release.
 
+## [3.0.0] - 2026-12-07
+
+### Added
+
+- A redesigned Mac workspace built with Tauri, with resizable panels and System, Light, and Dark appearances.
+- An improved editor with multiple cursors, find and replace, autocomplete, and language-aware highlighting inside project templates.
+- A searchable custom-token library with one focused editor, Text and Python modes, and a resizable list.
+- Minimize File templates and Custom tokens to the tab bar with Cmd+J, retaining panel sizes, edits, and cursor positions.
+- Resizable Settings with separate Appearance, Generation, Python, and Library tabs and plus/minus text-size controls.
+- One movable library folder for templates, tokens, Python settings, recovery drafts, and backups.
+- First-launch import from older MakeProject installations and MakeProject Lab, including custom template locations. Import copies files and preserves the originals; missing locations can be corrected before retrying.
+- Signed update packages for future Tauri updates, while keeping the existing update download compatible with older MakeProject versions.
+
+### Improved
+
+- Overwrite, Keep both, or Cancel when importing conflicting files, with backups of replaced files.
+- Image, SVG, and PDF previews; source-line links for errors; library undo; and recovery of unsaved work between launches.
+- Smoother startup and steady Python preamble editing.
+- Searchable, dated release history covering this update and the earlier recorded releases.
+
+### Compatibility
+
+- For Apple silicon Macs running macOS 11 or newer, matching the previously distributed architecture and native deployment target. Safari 14.1 or newer is required for the embedded WebKit runtime; install available Safari updates on older macOS versions.
+- Python for template generation is bundled. Existing custom Python interpreter settings are imported when applicable.
+- The app continues the existing ad-hoc-signed distribution and is not Apple-notarized. Its update archives are separately authenticated with the MakeProject updater signing key.
+
 ## [2.7.7] - 2026-12-02
 
 ### Improved

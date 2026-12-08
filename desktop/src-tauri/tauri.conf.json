@@ -1,0 +1,62 @@
+{
+    "$schema": "https://schema.tauri.app/config/2",
+    "productName": "MakeProject",
+    "version": "3.0.0",
+    "identifier": "com.makeproject.app",
+    "build": {
+        "beforeDevCommand": "npm run dev",
+        "devUrl": "http://localhost:1420",
+        "beforeBuildCommand": "npm run build",
+        "frontendDist": "../dist"
+    },
+    "app": {
+        "windows": [
+            {
+                "label": "main",
+                "title": "MakeProject",
+                "width": 1440,
+                "height": 960,
+                "minWidth": 1000,
+                "minHeight": 680,
+                "resizable": true,
+                "dragDropEnabled": true,
+                "titleBarStyle": "Overlay",
+                "hiddenTitle": true,
+                "trafficLightPosition": {
+                    "x": 16,
+                    "y": 26.5
+                }
+            }
+        ],
+        "security": {
+            "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost; frame-src 'self' data: blob:; object-src 'none'"
+        }
+    },
+    "plugins": {
+        "updater": {
+            "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVFMjZDREU0QjRFNkNCM0UKUldRK3krYTA1TTBtN3BCZnhZdHdYUGhvb09yUCtMMFM3VGRSZWE1NGpNVUNHS1JtMW9iMDVvNUIK",
+            "endpoints": [
+                "https://github.com/otanan/makeproject/releases/latest/download/latest.json"
+            ],
+            "requireSignedVersion": true,
+            "allowDowngrades": false
+        }
+    },
+    "bundle": {
+        "active": true,
+        "targets": [
+            "app"
+        ],
+        "resources": {
+            "resources/worker/": "worker/"
+        },
+        "icon": [
+            "icons/icon.icns",
+            "icons/icon.png"
+        ],
+        "macOS": {
+            "minimumSystemVersion": "11.0"
+        },
+        "createUpdaterArtifacts": true
+    }
+}

@@ -1,0 +1,14 @@
+.output-selection { color: var(--muted); overflow-wrap: anywhere; font-family: ui-monospace, monospace; }
+.output-progress { display: grid; gap: 12px; margin: 24px 0; }
+.output-progress progress { width: 100%; height: 5px; accent-color: var(--accent); }
+.output-conflicts { margin: 24px 0 12px; }
+.output-conflicts h3 { margin-bottom: 6px; }
+.conflict-bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; padding: 10px 0; color: var(--muted); }
+.conflict-list { max-height: 260px; overflow: auto; border-block: 1px solid var(--line); }
+.conflict-row { display: flex; align-items: center; gap: 20px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.conflict-row:last-child { border-bottom: 0; }
+.conflict-row > span { flex: 1; min-width: 0; }
+.conflict-row strong { display: block; overflow-wrap: anywhere; font-weight: 500; }
+.conflict-row small { display: block; margin-top: 4px; color: var(--muted); }
+.conflict-row select { width: 175px; flex-shrink: 0; }
+.import-conflict-name { overflow-wrap: anywhere; }

@@ -1,0 +1,43 @@
+[package]
+name = "makeproject"
+version = "3.0.0"
+description = "MakeProject desktop template editor and generator"
+authors = ["Jonathan Delgado"]
+edition = "2021"
+
+[lib]
+name = "makeproject_desktop"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri-plugin-dialog = "2"
+tauri-plugin-updater = { version = "=2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
+base64 = "0.23"
+minisign-verify = "0.3"
+semver = "1"
+url = "2"
+percent-encoding = "2"
+sha2 = "0.10"
+tempfile = "3"
+flate2 = "1"
+tar = "0.4"
+plist = "1"
+tokio = { version = "1", features = ["sync", "time", "macros"] }
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

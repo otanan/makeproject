@@ -1,0 +1,195 @@
+.settings-panel.settings-navigation-layout {
+    display: grid;
+    grid-template-columns: clamp(124px, 11em, 200px) minmax(0, 1fr);
+    gap: 24px;
+    overflow: hidden;
+    min-width: 0;
+    padding: 12px 0 0;
+    scrollbar-gutter: auto;
+}
+
+.settings-navigation {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    align-self: stretch;
+    min-width: 0;
+    overflow: auto;
+    padding: 0 4px 4px 0;
+}
+
+.settings-navigation > button {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    flex: none;
+    min-height: 36px;
+    padding: 8px 10px;
+    text-align: left;
+    color: var(--muted);
+    border-radius: 5px;
+    overflow-wrap: anywhere;
+}
+
+.settings-navigation > button[aria-selected='true'] {
+    background: var(--selection);
+    color: var(--text);
+}
+
+.settings-navigation > button svg,
+.settings-code-icon {
+    flex: none;
+    width: 17px;
+}
+
+.settings-code-icon {
+    font-family: 'SFMono-Regular', Menlo, monospace;
+    font-size: 12px;
+    letter-spacing: -1.5px;
+    white-space: nowrap;
+    overflow-wrap: normal;
+}
+
+.settings-content {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    overflow: auto;
+    padding: 0 10px 12px 0;
+    scrollbar-gutter: stable;
+}
+
+.settings-navigation-layout .settings-section {
+    flex: 1;
+    min-width: 0;
+    padding: 4px 0 0;
+    border: 0;
+}
+
+.settings-navigation-layout .settings-section[hidden] {
+    display: none;
+}
+
+.settings-section-header {
+    margin-bottom: 18px;
+}
+
+.settings-section-header > h3 {
+    font-weight: 600;
+}
+
+.settings-section-header > p {
+    margin: 5px 0 0;
+    color: var(--muted);
+    font-size: .92em;
+    line-height: 1.6;
+}
+
+.settings-navigation-layout .settings-row {
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: 10px 20px;
+    padding: 16px 0;
+}
+
+.settings-navigation-layout .settings-row > div:first-child:not(.font-control) {
+    flex: 1 1 180px;
+}
+
+.settings-navigation-layout .settings-row p {
+    max-width: none;
+}
+
+.settings-navigation-layout .settings-row + .settings-row {
+    border-top: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+}
+
+.settings-navigation-layout .settings-font-control {
+    gap: 6px;
+    flex: 0 1 auto;
+    max-width: 100%;
+    min-width: 0;
+}
+
+.settings-font-control .font-step-button {
+    flex: none;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+    border-radius: 5px;
+    background: var(--field);
+    font-size: 17px;
+    line-height: 1;
+}
+
+.settings-font-control .font-step-button:disabled {
+    opacity: .35;
+}
+
+.settings-font-control input[type='range'] {
+    flex: 1 1 112px;
+    width: 112px;
+    min-width: 44px;
+}
+
+.settings-navigation-layout .settings-font-control output {
+    flex: none;
+    min-width: 3.2em;
+    color: var(--muted);
+}
+
+.settings-navigation-layout .settings-python-section:not([hidden]) {
+    display: flex;
+    flex-direction: column;
+}
+
+.settings-navigation-layout .settings-preamble-block {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 270px;
+}
+
+.settings-navigation-layout .settings-preamble-editor {
+    flex: 1;
+    height: auto;
+    min-height: 190px;
+    max-height: none;
+    background: var(--field);
+    resize: none;
+}
+
+.settings-navigation-layout .settings-path-control {
+    flex-wrap: wrap;
+}
+
+.settings-navigation-layout .settings-path-control input {
+    min-width: min(100%, 220px);
+    flex: 1 1 220px;
+}
+
+.settings-navigation-layout .settings-library-location,
+.settings-navigation-layout .settings-library-apply {
+    flex-wrap: wrap;
+}
+
+.settings-navigation-layout .settings-library-location code {
+    min-width: min(100%, 190px);
+}
+
+.settings-navigation-layout .form-error {
+    flex: none;
+    margin: 16px 0 0;
+}
+
+/* A save-status change must not wrap the footer and resize the editor. */
+.settings-dialog .dialog-footer > .settings-save-status {
+    flex: 1 1 13em;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
